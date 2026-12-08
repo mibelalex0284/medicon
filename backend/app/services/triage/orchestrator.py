@@ -1,32 +1,37 @@
+import hashlib
 import json
+from copy import deepcopy
+from uuid import uuid4
 import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.exceptions import (
-    ForbiddenError,
+    ConflictError,
+    TriageLLMUnavailableError,
     InvalidStateTransitionError,
     NotFoundError,
 )
 from app.models.specialty import Specialty
-from app.models.triage_answer import TriageAnswer
 from app.models.triage_assessment import TriageAssessment, TriageUrgency
-from app.models.triage_message import TriageMessage
-from app.models.triage_session import TriageSession, TriageSessionStatus
+from app.models.triage_message import TriageMessage, TriageTurnReceipt
+from app.models.triage_session import TriageDisposition, TriageSession
 from app.repositories.patient_repository import patient_repo
 from app.repositories.specialty_repository import specialty_repo
 from app.repositories.triage_repository import triage_repo
-from app.schemas.patient_state import PatientState, SymptomObservation
+from app.schemas.patient_state import PatientState
 from app.schemas.triage import (
     PreConsultationReportResponse,
     SelectedQuestionSummary,
-    TriageAssessmentResponse,
     TriageConversationalTurnResponse,
 )
 from app.services.llm import get_llm_provider
+from app.services.llm.gemini import CONTROLLED_EVIDENCE_MAP
 from app.services.llm.provider import (
     EvidenceStatus,
     ExtractedEvidenceItem,
@@ -35,13 +40,21 @@ from app.services.llm.provider import (
 )
 from app.services.triage.evidence_provider import DDXPlusEvidenceProvider, ddxplus_provider
 from app.services.triage.question_selector import (
-    ControlledQuestion,
     InformationCompletenessQuestionSelector,
     question_selector as default_question_selector,
 )
 from app.services.triage.stopping_policy import (
     TriageStoppingPolicy,
     stopping_policy as default_stopping_policy,
+)
+from app.services.triage_safety import (
+    CLARIFICATION_CUES,
+    CLARIFICATION_QUESTIONS,
+    EMERGENCY_GUIDANCE,
+    HUMAN_REVIEW_GUIDANCE,
+    assessment_response,
+    note_ambiguity,
+    resolve_ambiguity,
 )
 from app.services.triage_service import TriageService
 
@@ -102,264 +115,336 @@ class ConversationalTriageOrchestrator:
             self.question_selector.llm_provider = provider
 
     def process_patient_turn(
-        self,
-        session_id: str,
-        patient_message_text: str,
-        actor_auth_user_id: str,
+        self, session_id: str, patient_message_text: str, actor_auth_user_id: str,
+        request_id: Optional[str] = None,
     ) -> TriageConversationalTurnResponse:
-        """Processes one conversational turn:
-        1. Ownership & state validation
-        2. Reconstructs in-memory PatientState from history
-        3. Deterministic Pre-extraction red-flag screening
-        4. Structured LLM clinical evidence extraction (with active question context)
-        5. Ontology evidence validation & state updating
-        6. Deterministic Post-extraction safety gate
-        7. Information completeness evaluation
-        8. Adaptive question selection & stopping evaluation
-        9. LLM empathetic conversational question phrasing
-        10. Atomic database persistence
-        """
-        session = TriageService.get_session(self.db, session_id)
-        TriageService._assert_patient_ownership(self.db, session, actor_auth_user_id)
+        request_id = request_id or str(uuid4())
+        payload_hash = hashlib.sha256(patient_message_text.encode("utf-8")).hexdigest()
+        raw_flags, uncertain = TriageService._screen_red_flags_detailed(patient_message_text, [])
+        response = None
+        for attempt in range(2):
+            try:
+                session = TriageService.get_session(self.db, session_id)
+                TriageService._assert_patient_ownership(self.db, session, actor_auth_user_id)
+                receipt = self.db.get(TriageTurnReceipt, (session_id, request_id))
+                if receipt:
+                    return self._replay_turn(session, receipt, payload_hash)
+                if session.effective_disposition not in (
+                    TriageDisposition.IN_PROGRESS, TriageDisposition.CLARIFICATION_REQUIRED,
+                ) and not (raw_flags and session.effective_disposition != TriageDisposition.EMERGENCY_ESCALATION):
+                    raise InvalidStateTransitionError(
+                        message="This triage session has ended", code="SESSION_NOT_IN_PROGRESS",
+                    )
+                history = triage_repo.get_session_messages(self.db, session_id)
+                turn_count = max((m.turn_index for m in history), default=0) + 1
+                state = self._reconstruct_patient_state(session, history, turn_count)
+                response = self._evaluate_turn(
+                    session, state, history, patient_message_text, str(uuid4()), raw_flags, uncertain,
+                )
+                session.revision += 1
+                response.revision = session.revision
+                stored = response.model_dump(
+                    mode="json", exclude={"patient_message", "assistant_message", "extracted_evidences", "assessment"},
+                )
+                self.db.add(TriageTurnReceipt(
+                    session_id=session_id, request_id=request_id, turn_index=turn_count,
+                    revision=session.revision, payload_hash=payload_hash, response=stored,
+                ))
+                self.db.commit()
+                return response
+            except (StaleDataError, IntegrityError):
+                self.db.rollback()
+                if attempt == 0:
+                    receipt = self.db.get(TriageTurnReceipt, (session_id, request_id))
+                    if receipt or raw_flags:
+                        continue
+                if raw_flags or (response and response.disposition == TriageDisposition.EMERGENCY_ESCALATION):
+                    self._block_after_unsaved_emergency(session_id, actor_auth_user_id)
+                    return self._unsaved_turn(session_id, patient_message_text, emergency=True)
+                raise ConflictError(
+                    message="Triage changed while this turn was processing. Refresh before retrying.",
+                    code="TRIAGE_REVISION_CONFLICT",
+                ) from None
+            except SQLAlchemyError:
+                self.db.rollback()
+                emergency = bool(raw_flags or (response and response.disposition == TriageDisposition.EMERGENCY_ESCALATION))
+                if emergency:
+                    self._block_after_unsaved_emergency(session_id, actor_auth_user_id)
+                return self._unsaved_turn(session_id, patient_message_text, emergency=emergency)
+        raise ConflictError(code="TRIAGE_REVISION_CONFLICT")
 
-        if session.status != TriageSessionStatus.IN_PROGRESS:
-            raise InvalidStateTransitionError(
-                message="Cannot send messages to a completed or escalated session",
-                code="SESSION_NOT_IN_PROGRESS",
-            )
-
-        # 1. Retrieve history and reconstruct PatientState
-        history = triage_repo.get_session_messages(self.db, session_id)
-        turn_count = sum(1 for m in history if m.sender == "patient") + 1
-
-        state = self._reconstruct_patient_state(session, history, turn_count)
-
-        # Identify active controlled question from last assistant message
-        active_question_text = None
-        active_evidence_id = None
-        for msg in reversed(history):
-            if msg.sender == "assistant" and msg.extracted_evidence:
-                try:
-                    asst_meta = json.loads(msg.extracted_evidence)
-                    if isinstance(asst_meta, dict) and "selected_evidence_id" in asst_meta:
-                        active_evidence_id = asst_meta["selected_evidence_id"]
-                        active_question_text = msg.content
-                        break
-                except Exception:
-                    pass
-
-        # 2. Step 1 Hard Safety Gate: Deterministic Pre-Extraction Screening
-        raw_red_flags, uncertain_red_flags = TriageService._screen_red_flags_detailed(
-            input_text=patient_message_text.lower(), answers=[]
+    def _unsaved_turn(self, session_id: str, text: str, *, emergency: bool) -> TriageConversationalTurnResponse:
+        return TriageConversationalTurnResponse(
+            session_id=session_id, conversation_turn=0, is_complete=True, persisted=False,
+            disposition=(TriageDisposition.EMERGENCY_ESCALATION if emergency
+                         else TriageDisposition.HUMAN_REVIEW_REQUIRED),
+            stop_reason="PERSISTENCE_UNAVAILABLE",
+            patient_message=text,
+            assistant_message=EMERGENCY_GUIDANCE if emergency else HUMAN_REVIEW_GUIDANCE,
         )
-        if raw_red_flags:
-            state.emergency_detected = True
-            state.safety_flags.extend(raw_red_flags)
-            return self._handle_emergency_escalation(
-                session=session,
-                state=state,
-                patient_message_text=patient_message_text,
-                turn_count=turn_count,
-                red_flags=raw_red_flags,
-            )
-        if uncertain_red_flags:
-            # Preserve uncertainty without silent negative or affirmative assumption
-            for u_flag in uncertain_red_flags:
-                u_entry = f"UNCERTAIN_{u_flag}"
-                if u_entry not in state.safety_flags:
-                    state.safety_flags.append(u_entry)
 
-        # 3. Step 2: Structured Clinical Extraction (with deterministic shortcut for unambiguous replies)
-        extraction_context = {
+    def _block_after_unsaved_emergency(self, session_id: str, actor: str) -> None:
+        try:
+            session = TriageService.get_session(self.db, session_id)
+            TriageService._assert_patient_ownership(self.db, session, actor)
+            session.apply_disposition(TriageDisposition.EMERGENCY_ESCALATION)
+            if session.assessment:
+                session.assessment.needs_escalation = True
+                session.assessment.red_flag_detected = True
+                session.assessment.recommended_specialty = None
+            self.db.commit()
+        except (SQLAlchemyError, NotFoundError):
+            self.db.rollback()
+
+    def _replay_turn(self, session: TriageSession, receipt: TriageTurnReceipt, payload_hash: str):
+        if receipt.payload_hash != payload_hash:
+            raise ConflictError(message="This request ID was already used with different text.", code="TURN_ID_REUSED")
+        if receipt.revision != session.revision:
+            raise ConflictError(message="Triage has changed since this turn. Refresh the session.", code="TRIAGE_REVISION_CONFLICT")
+        messages = self.db.query(TriageMessage).filter_by(
+            session_id=session.id, turn_index=receipt.turn_index,
+        ).all()
+        by_sender = {item.sender: item for item in messages}
+        patient = by_sender["patient"]
+        payload = json.loads(patient.extracted_evidence or "{}")
+        return TriageConversationalTurnResponse(
+            **receipt.response, patient_message=patient.content,
+            assistant_message=by_sender["assistant"].content,
+            extracted_evidences=payload.get("items", []),
+            assessment=assessment_response(session.assessment, session.effective_disposition) if session.assessment else None,
+        )
+
+    def _evaluate_turn(self, session, state, history, text, message_id, raw_flags, uncertain):
+        active = next((m for m in reversed(history) if m.sender == "assistant"), None)
+        try:
+            active_meta = json.loads(active.extracted_evidence or "{}") if active else {}
+        except (ValueError, TypeError):
+            active_meta = {}
+        if not isinstance(active_meta, dict):
+            active_meta = {}
+        safety_code = active_meta.get("clarification_code")
+        short_reply = text.strip().lower().strip(".!?")
+        if raw_flags:
+            return self._emergency(session, state, text, message_id, raw_flags, [])
+        if safety_code and short_reply in {"yes", "no"} and any(
+            item["code"] == safety_code for item in state.unresolved_critical
+        ):
+            resolve_ambiguity(state, safety_code, message_id, text)
+            if short_reply == "yes":
+                return self._emergency(session, state, text, message_id, [safety_code], [])
+
+        initial_text = session.confirmed_input or session.original_input
+        if not history and initial_text != text:
+            initial_flags, initial_uncertain = TriageService._screen_red_flags_detailed(initial_text, [])
+            if initial_flags:
+                return self._emergency(session, state, text, message_id, initial_flags, [])
+            for code in self._clarification_codes(initial_text, initial_uncertain):
+                note_ambiguity(state, code, session.id, initial_text)
+                state.critical_ambiguities[-1]["source_field"] = "initial_input"
+        for code in self._clarification_codes(text, uncertain):
+            note_ambiguity(state, code, message_id, text)
+
+        context = {
             "chief_complaint": state.chief_complaint,
             "known_present": list(state.known_present_evidence.keys()),
             "known_absent": state.known_absent_evidence,
-            "active_question_text": active_question_text,
-            "active_evidence_id": active_evidence_id,
+            "active_question_text": active.content if active else None,
+            "active_evidence_id": active_meta.get("selected_evidence_id"),
             "session_id": session.id,
-            "turn_index": turn_count,
+            "turn_index": state.conversation_turn,
         }
-        deterministic_result = self._try_deterministic_answer_extraction(
-            patient_message_text=patient_message_text,
-            context=extraction_context,
-        )
-        if deterministic_result is not None:
-            extracted = deterministic_result
-        else:
-            extracted = self._extract_evidence(patient_message_text, extraction_context)
+        if not self.evidence_provider.is_loaded:
+            return self._finalize_session(session, state, text, state.conversation_turn,
+                                          "EVIDENCE_UNAVAILABLE", True, [], message_id=message_id)
+        direct = self._try_deterministic_answer_extraction(text, context)
+        try:
+            extracted = direct or self._extract_evidence(text, context)
+            if not isinstance(extracted, ExtractedEvidenceResult):
+                extracted = ExtractedEvidenceResult.model_validate(extracted)
+        except Exception as exc:
+            if not state.unresolved_critical:
+                if isinstance(exc, TriageLLMUnavailableError):
+                    raise
+                raise TriageLLMUnavailableError(message=HUMAN_REVIEW_GUIDANCE) from None
+            return self._finalize_session(session, state, text, state.conversation_turn,
+                                          "EVIDENCE_UNAVAILABLE", True, [], message_id=message_id)
 
-        # 4. Step 3: Ontology Evidence Validation
-        validated_evidences: List[Dict[str, Any]] = []
-        for item in extracted.items:
-            valid, err_msg = self.evidence_provider.validate_evidence(
-                item.evidence_code, item.value
-            )
-            if not valid:
-                logger.info(f"Filtered invalid clinical evidence: {item.evidence_code} ({err_msg})")
-                continue
-
-            norm_code = item.evidence_code
-            ev_meta = self.evidence_provider.get_evidence(norm_code)
-            ev_name = ev_meta.get("name", "") if ev_meta else norm_code
-
-            validated_evidences.append({
-                "evidence_code": norm_code,
-                "status": item.status.value,
-                "value": item.value,
-                "confidence": item.confidence,
-            })
-
-            if norm_code == "adaptive_functional_impact":
-                if item.status == EvidenceStatus.PRESENT:
-                    state.functional_impact = str(item.value) if item.value is not None else "Significant interference with daily activities or sleep"
-                elif item.status == EvidenceStatus.ABSENT:
-                    state.functional_impact = str(item.value) if item.value is not None else "No significant functional impact reported"
-
-            if item.status == EvidenceStatus.PRESENT:
-                state.mark_present(norm_code, item.value or True, name=ev_name)
-            elif item.status == EvidenceStatus.ABSENT:
-                state.mark_absent(norm_code, name=ev_name)
-            elif item.status == EvidenceStatus.UNKNOWN:
-                state.mark_unknown(norm_code, name=ev_name)
-
-        if extracted.duration:
-            state.symptom_duration = extracted.duration
-        if extracted.severity:
-            state.symptom_severity = extracted.severity
-        if extracted.measurements:
-            for m in extracted.measurements:
-                state.measurements[m.name] = m.value
-        if getattr(extracted, "declined_to_continue", False):
-            state.declined_to_continue = True
-        if getattr(extracted, "corrections", None):
-            for corr in extracted.corrections:
-                state.record_correction(corr)
-
-        # 5. Step 4 Hard Safety Gate: Deterministic Post-Extraction Screening
-        # Re-runs immediately upon any finding or patient correction
+        items = self._record_extraction(state, text, message_id, extracted, direct is not None)
         post_flags = self._screen_post_extraction_flags(state)
         if post_flags:
-            state.emergency_detected = True
-            state.safety_flags.extend(post_flags)
-            return self._handle_emergency_escalation(
-                session=session,
-                state=state,
-                patient_message_text=patient_message_text,
-                turn_count=turn_count,
-                red_flags=post_flags,
-                extracted_data=validated_evidences,
-            )
-
-        # 6. Step 5: Information Completeness Scoring
+            return self._emergency(session, state, text, message_id, post_flags, items)
         state.completeness_score = self.question_selector.compute_completeness_score(state)
+        if state.unresolved_critical and re.fullmatch(
+            r"(?:stop|stop asking|no more questions|i don't want to answer|just find me a doctor)[.!]?",
+            text.strip(), re.IGNORECASE,
+        ):
+            state.declined_to_continue = True
+        stop, reason, review = self.stopping_policy.should_stop_pre_question(state)
+        if stop:
+            return self._finalize_session(session, state, text, state.conversation_turn,
+                                          str(reason), review, items, message_id=message_id)
 
-        # 6b. Step 5b: Pre-question Stopping Evaluation
-        # Avoid unnecessary LLM question proposal if interaction terminal conditions are already reached
-        pre_stop, pre_reason, pre_esc = self.stopping_policy.should_stop_pre_question(state)
-        if pre_stop:
-            return self._finalize_session(
-                session=session,
-                state=state,
-                patient_message_text=patient_message_text,
-                turn_count=turn_count,
-                stop_reason=str(pre_reason),
-                needs_escalation=pre_esc,
-                extracted_data=validated_evidences,
-            )
+        if state.unresolved_critical:
+            code = state.unresolved_critical[0]["code"]
+            question = CLARIFICATION_QUESTIONS[code]
+            session.apply_disposition(TriageDisposition.CLARIFICATION_REQUIRED)
+            self._stage_turn(session, state, text, question, message_id, items, {"clarification_code": code})
+            return self._turn_response(session, state, text, question, items)
 
-        # 7. Step 6: Select Adaptive Next Question
-        past_question_texts = [
-            msg.content for msg in history if msg.sender == "assistant"
-        ]
         selector_context = {
-            "latest_message": patient_message_text,
-            "past_question_texts": past_question_texts,
+            "latest_message": text,
+            "past_question_texts": [msg.content for msg in history if msg.sender == "assistant"],
             "conversation_history": [
-                {"sender": m.sender, "content": m.content} for m in history
-            ] + [{"sender": "patient", "content": patient_message_text}],
+                {"sender": msg.sender, "content": msg.content} for msg in history
+            ] + [{"sender": "patient", "content": text}],
         }
-        next_question, proposal, rejection_reason = self.question_selector.select_next_adaptive_question(
-            state=state, context=selector_context
-        )
+        try:
+            question, proposal, _ = self.question_selector.select_next_adaptive_question(state, selector_context)
+        except TriageLLMUnavailableError:
+            raise
+        except Exception:
+            raise TriageLLMUnavailableError(message=HUMAN_REVIEW_GUIDANCE) from None
+        stop, reason, review = self.stopping_policy.should_stop(state, question, proposal)
+        if stop or question is None:
+            return self._finalize_session(session, state, text, state.conversation_turn,
+                                          str(reason), review, items, message_id=message_id)
 
-        # 8. Step 7: Evaluate Stopping Policy
-        should_stop, stop_reason, needs_esc = self.stopping_policy.should_stop(
-            state=state, next_question=next_question, proposal=proposal
+        session.apply_disposition(TriageDisposition.IN_PROGRESS)
+        self._stage_turn(session, state, text, question.question_text, message_id, items, {
+            "selected_evidence_id": question.evidence_id, "intent": question.intent,
+            "target_information": question.target_information, "reason": question.reason,
+        })
+        response = self._turn_response(session, state, text, question.question_text, items)
+        response.selected_question = SelectedQuestionSummary(
+            evidence_id=question.evidence_id, question_text=question.question_text,
+            data_type=question.data_type, possible_values=question.possible_values,
+            category=question.category, is_antecedent=question.is_antecedent,
+            expected_information_gain=question.expected_information_gain,
         )
+        return response
 
-        if should_stop or next_question is None:
-            # Finalize session and route to appropriate specialty
-            return self._finalize_session(
-                session=session,
-                state=state,
-                patient_message_text=patient_message_text,
-                turn_count=turn_count,
-                stop_reason=str(stop_reason),
-                needs_escalation=needs_esc,
-                extracted_data=validated_evidences,
+    def _clarification_codes(self, text, uncertain):
+        codes = set(uncertain)
+        for code, cue in CLARIFICATION_CUES.items():
+            match = re.search(cue, text, re.IGNORECASE)
+            if match and not self._is_keyword_negated_in_text(text, match.group()):
+                codes.add(code)
+        return sorted(codes)
+
+    def _record_extraction(self, state, text, message_id, extracted, deterministic):
+        items = []
+        critical_statuses = {}
+        for item in extracted.items:
+            code = item.evidence_code
+            critical = self.EMERGENCY_EVIDENCE_CODES.get(code) or self.EMERGENCY_EVIDENCE_CODES.get(code.split("_@_")[0])
+            if critical:
+                critical_statuses.setdefault(critical, set()).add(item.status)
+        for item in extracted.items:
+            code = item.evidence_code
+            valid, _ = self.evidence_provider.validate_evidence(code, item.value)
+            if not valid:
+                continue
+            critical = self.EMERGENCY_EVIDENCE_CODES.get(code) or self.EMERGENCY_EVIDENCE_CODES.get(code.split("_@_")[0])
+            status = item.status.value
+            quote = item.source_quote
+            offset = text.find(quote) if quote else -1
+            source_span = [offset, offset + len(quote)] if offset >= 0 else None
+            historical = item.temporality == "HISTORICAL"
+            if critical and (
+                len(critical_statuses[critical]) > 1
+                or item.status in (EvidenceStatus.UNKNOWN, EvidenceStatus.AMBIGUOUS, EvidenceStatus.CONTRADICTORY)
+                or (item.status == EvidenceStatus.PRESENT and not deterministic)
+            ):
+                kind = "CONTRADICTORY" if len(critical_statuses[critical]) > 1 or status == "CONTRADICTORY" else "AMBIGUOUS"
+                if not historical or kind == "CONTRADICTORY":
+                    note_ambiguity(state, critical, message_id, text, kind=kind)
+                status = kind
+            if status == "ABSENT" and not (deterministic or self._supported_absence(text, code)):
+                status = "UNKNOWN"
+            provenance = "CONTROLLED_ANSWER" if deterministic else (
+                "SOURCE_SPAN" if source_span else "MODEL_PROPOSED"
             )
+            record = {
+                "evidence_code": code, "status": status, "value": item.value,
+                "proposed_status": item.status.value,
+                "confidence": item.confidence, "source_message_id": message_id,
+                "source_span": source_span, "temporality": item.temporality,
+                "provenance": provenance,
+            }
+            items.append(record)
+            if historical or (critical and not deterministic):
+                continue
+            name = self.evidence_provider.get_evidence_name(code)
+            if status == "PRESENT":
+                state.mark_present(code, item.value if item.value is not None else True, name=name)
+            elif status == "ABSENT":
+                state.mark_absent(code, name=name)
+            elif status in ("UNKNOWN", "AMBIGUOUS", "CONTRADICTORY"):
+                state.mark_unknown(code, name=name)
+            if code == "adaptive_functional_impact" and status in ("PRESENT", "ABSENT"):
+                state.functional_impact = str(item.value) if item.value is not None else (
+                    "Significant interference with daily activities or sleep" if status == "PRESENT"
+                    else "No significant functional impact reported"
+                )
+        if extracted.duration:
+            state.symptom_duration = extracted.duration
+        if extracted.severity is not None:
+            state.symptom_severity = extracted.severity
+        for measurement in extracted.measurements:
+            state.measurements[measurement.name] = measurement.value
+        state.declined_to_continue |= extracted.declined_to_continue
+        for correction in extracted.corrections:
+            state.record_correction(correction)
+        return items
 
-        # 9. Step 8: Adaptive Clinical Question
-        selected_question_text = next_question.question_text
+    @staticmethod
+    def _supported_absence(text: str, code: str) -> bool:
+        terms = [phrase for phrase, evidence_id in CONTROLLED_EVIDENCE_MAP.items()
+                 if evidence_id == code and phrase != "can't breathe"]
+        clauses = re.split(r"[.!?;,]|\b(?:but|however|although|except)\b", text.lower())
+        for clause in clauses:
+            if re.search(r"\b(?:not sure|unsure|maybe|uncertain|don't know)\b", clause):
+                continue
+            for term in terms:
+                negated_term = r"\b(?:no|not|without|never|denies|don't|didn't)\s+(?:\w+\s+){0,4}" + re.escape(term) + r"\b"
+                if re.search(negated_term, clause):
+                    return True
+        return False
 
-        # 10. Step 9: Atomic Database Persistence for Active Turn
-        persistence_payload = {
-            "items": validated_evidences,
-            "duration": state.symptom_duration,
-            "severity": state.symptom_severity,
-            "functional_impact": state.functional_impact,
-            "corrections": state.corrections,
-            "declined": state.declined_to_continue,
-        }
+    def _stage_turn(self, session, state, text, assistant, message_id, items, assistant_meta):
+        for ambiguity in state.unresolved_critical:
+            ambiguity["decision"] = session.disposition.value
+        session.critical_ambiguities = state.critical_ambiguities
         triage_repo.add_message(
-            db=self.db,
-            session_id=session.id,
-            sender="patient",
-            content=patient_message_text,
-            turn_index=turn_count,
-            extracted_evidence=json.dumps(persistence_payload),
+            self.db, session.id, "patient", text, state.conversation_turn,
+            json.dumps({
+                "items": items, "duration": state.symptom_duration,
+                "severity": state.symptom_severity, "functional_impact": state.functional_impact,
+                "measurements": state.measurements, "corrections": state.corrections,
+                "declined": state.declined_to_continue,
+                "critical_ambiguities": state.critical_ambiguities,
+            }), commit=False, message_id=message_id,
+        )
+        triage_repo.add_message(
+            self.db, session.id, "assistant", assistant, state.conversation_turn,
+            json.dumps({**assistant_meta, "disposition": session.disposition.value}), commit=False,
         )
 
-        asst_metadata = {
-            "selected_evidence_id": next_question.evidence_id,
-            "intent": next_question.intent,
-            "target_information": next_question.target_information,
-            "reason": next_question.reason,
-            "information_gain": next_question.expected_information_gain,
-        }
-        triage_repo.add_message(
-            db=self.db,
-            session_id=session.id,
-            sender="assistant",
-            content=selected_question_text,
-            turn_index=turn_count,
-            extracted_evidence=json.dumps(asst_metadata),
-        )
-
-        state.record_question_asked(next_question.evidence_id)
-
+    def _turn_response(self, session, state, text, assistant, items, reason=None, assessment=None):
         return TriageConversationalTurnResponse(
-            session_id=session.id,
-            conversation_turn=turn_count,
-            is_complete=False,
-            stop_reason=None,
-            patient_message=patient_message_text,
-            assistant_message=selected_question_text,
-            extracted_evidences=validated_evidences,
-            selected_question=SelectedQuestionSummary(
-                evidence_id=next_question.evidence_id,
-                question_text=next_question.question_text,
-                data_type=next_question.data_type,
-                possible_values=next_question.possible_values,
-                category=next_question.category,
-                is_antecedent=next_question.is_antecedent,
-                expected_information_gain=next_question.expected_information_gain,
-            ),
-            completeness_score=state.completeness_score,
-            uncertainty_score=round(1.0 - state.completeness_score, 2),
-            safety_flags=state.safety_flags,
-            assessment=None,
+            session_id=session.id, conversation_turn=state.conversation_turn, is_complete=assessment is not None,
+            disposition=session.disposition, stop_reason=reason, patient_message=text, assistant_message=assistant,
+            extracted_evidences=items, completeness_score=state.completeness_score,
+            uncertainty_score=round(1 - state.completeness_score, 2),
+            safety_flags=state.safety_flags + [f"UNCERTAIN_{i['code']}" for i in state.unresolved_critical],
+            assessment=assessment_response(assessment, session.disposition) if assessment else None,
         )
+
+    def _emergency(self, session, state, text, message_id, flags, items):
+        state.emergency_detected = True
+        state.safety_flags = flags
+        return self._finalize_session(session, state, text, state.conversation_turn,
+                                      "EMERGENCY_RED_FLAG", True, items, message_id=message_id)
 
     def _reconstruct_patient_state(
         self,
@@ -372,6 +457,7 @@ class ConversationalTriageOrchestrator:
             patient_id=session.patient_id,
             conversation_turn=turn_count,
             chief_complaint=session.confirmed_input or session.original_input,
+            critical_ambiguities=deepcopy(session.critical_ambiguities or []),
         )
 
         # Seed from confirmed original input if no messages yet
@@ -390,6 +476,7 @@ class ConversationalTriageOrchestrator:
                             state.functional_impact = payload.get("functional_impact")
                         if payload.get("declined"):
                             state.declined_to_continue = True
+                        state.measurements.update(payload.get("measurements") or {})
                         if payload.get("corrections"):
                             for corr in payload.get("corrections"):
                                 state.record_correction(corr)
@@ -398,6 +485,11 @@ class ConversationalTriageOrchestrator:
                     if isinstance(items, list):
                         for item in items:
                             code = item.get("evidence_code")
+                            critical = self.EMERGENCY_EVIDENCE_CODES.get(code) or self.EMERGENCY_EVIDENCE_CODES.get(code.split("_@_")[0])
+                            if item.get("temporality") == "HISTORICAL" or (
+                                critical and item.get("provenance") not in (None, "CONTROLLED_ANSWER")
+                            ):
+                                continue
                             st = item.get("status")
                             val = item.get("value", True)
                             msg_id_str = str(msg.id) if hasattr(msg, "id") and msg.id else None
@@ -410,10 +502,10 @@ class ConversationalTriageOrchestrator:
                                 state.mark_present(code, val, source_message_id=msg_id_str)
                             elif code and st == "ABSENT":
                                 state.mark_absent(code, source_message_id=msg_id_str)
-                            elif code and st == "UNKNOWN":
+                            elif code and st in ("UNKNOWN", "AMBIGUOUS", "CONTRADICTORY"):
                                 state.mark_unknown(code, source_message_id=msg_id_str)
                 except Exception as exc:
-                    logger.warning(f"Failed to replay message evidence: {exc}")
+                    logger.warning("Failed to replay message evidence (%s)", type(exc).__name__)
 
             elif msg.sender == "assistant" and msg.extracted_evidence:
                 try:
@@ -421,7 +513,7 @@ class ConversationalTriageOrchestrator:
                     if isinstance(asst_meta, dict) and "selected_evidence_id" in asst_meta:
                         state.record_question_asked(asst_meta["selected_evidence_id"])
                 except Exception as exc:
-                    logger.warning(f"Failed to replay assistant question: {exc}")
+                    logger.warning("Failed to replay assistant question (%s)", type(exc).__name__)
 
         return state
 
@@ -525,7 +617,7 @@ class ConversationalTriageOrchestrator:
 
         logger.info(
             f"Deterministic extraction applied for evidence '{active_evidence_id}': "
-            f"reply '{raw}' -> status={target_status.value} value={target_value} (Gemini bypassed)"
+            f"status={target_status.value} (Gemini bypassed)"
         )
 
         return ExtractedEvidenceResult(
@@ -578,97 +670,6 @@ class ConversationalTriageOrchestrator:
             elif base_id in self.EMERGENCY_EVIDENCE_CODES:
                 flags.append(self.EMERGENCY_EVIDENCE_CODES[base_id])
         return list(set(flags))
-
-    def _handle_emergency_escalation(
-        self,
-        session: TriageSession,
-        state: PatientState,
-        patient_message_text: str,
-        turn_count: int,
-        red_flags: List[str],
-        extracted_data: Optional[List[Dict[str, Any]]] = None,
-    ) -> TriageConversationalTurnResponse:
-        now = datetime.now(timezone.utc)
-        session.status = TriageSessionStatus.ESCALATED
-        session.completed_at = now
-
-        rationale = (
-            f"Emergency red-flag indicators detected: [{', '.join(red_flags)}]. "
-            "Immediate medical escalation is required."
-        )
-        guidance = (
-            "Emergency warning signs were detected. Seek urgent medical attention "
-            "or proceed to the nearest emergency department immediately."
-        )
-
-        assessment = TriageAssessment(
-            triage_session_id=session.id,
-            urgency=TriageUrgency.HIGH,
-            confidence=1.0,
-            needs_escalation=True,
-            red_flag_detected=True,
-            red_flag_codes=red_flags,
-            recommended_specialty_id=None,
-            rationale=rationale,
-            assessed_at=now,
-        )
-        self.db.add(assessment)
-        self.db.add(session)
-
-        # Assistant emergency message
-        assistant_emergency_msg = (
-            "⚠️ Immediate medical attention required: We detected symptoms indicating a potential medical emergency. "
-            "Please call emergency services (e.g., 911) or proceed to the nearest emergency department immediately."
-        )
-
-        triage_repo.add_message(
-            db=self.db,
-            session_id=session.id,
-            sender="patient",
-            content=patient_message_text,
-            turn_index=turn_count,
-            extracted_evidence=json.dumps(extracted_data or {"red_flags": red_flags}),
-        )
-
-        triage_repo.add_message(
-            db=self.db,
-            session_id=session.id,
-            sender="assistant",
-            content=assistant_emergency_msg,
-            turn_index=turn_count,
-            extracted_evidence=json.dumps({"escalation_reason": "EMERGENCY_RED_FLAG"}),
-        )
-
-        self.db.commit()
-        self.db.refresh(assessment)
-
-        return TriageConversationalTurnResponse(
-            session_id=session.id,
-            conversation_turn=turn_count,
-            is_complete=True,
-            stop_reason="EMERGENCY_RED_FLAG",
-            patient_message=patient_message_text,
-            assistant_message=assistant_emergency_msg,
-            extracted_evidences=extracted_data or [],
-            selected_question=None,
-            completeness_score=state.completeness_score,
-            uncertainty_score=0.0,
-            safety_flags=red_flags,
-            assessment=TriageAssessmentResponse(
-                id=assessment.id,
-                triage_session_id=assessment.triage_session_id,
-                urgency=assessment.urgency,
-                confidence=assessment.confidence,
-                needs_escalation=assessment.needs_escalation,
-                red_flag_detected=assessment.red_flag_detected,
-                red_flag_codes=assessment.red_flag_codes,
-                recommended_specialty_id=None,
-                recommended_specialty_name=None,
-                rationale=assessment.rationale,
-                guidance=guidance,
-                assessed_at=assessment.assessed_at,
-            ),
-        )
 
     @staticmethod
     def _is_keyword_negated_in_text(text: str, keyword: str) -> bool:
@@ -764,189 +765,47 @@ class ConversationalTriageOrchestrator:
         return urgency, round(confidence, 2), rationale_summary
 
     def _finalize_session(
-        self,
-        session: TriageSession,
-        state: PatientState,
-        patient_message_text: str,
-        turn_count: int,
-        stop_reason: str,
-        needs_escalation: bool,
-        extracted_data: List[Dict[str, Any]],
+        self, session: TriageSession, state: PatientState, patient_message_text: str,
+        turn_count: int, stop_reason: str, needs_escalation: bool,
+        extracted_data: List[Dict[str, Any]], *, message_id: Optional[str] = None,
     ) -> TriageConversationalTurnResponse:
-        now = datetime.now(timezone.utc)
-
-        # 1. Determine Urgency & Confidence (Non-disease clinical acuity)
-        urgency, confidence, rationale_summary = self._calculate_acuity_and_urgency(state, stop_reason)
-
-        is_uncertain = (
-            stop_reason in ("UNCERTAINTY_HUMAN_REVIEW", "ESCALATE_UNCERTAIN")
-            or state.requires_human_review
-            or needs_escalation
-            or confidence < TriageService.CONFIDENCE_THRESHOLD
-        )
-
-        specialty = self._determine_specialty(state)
-        spec_name = specialty.name if specialty else "General Medicine"
-
-        if stop_reason == "EMERGENCY_RED_FLAG":
-            session.status = TriageSessionStatus.ESCALATED
-            needs_escalation = True
-            guidance = (
-                "Emergency warning signs were detected. Seek urgent medical attention "
-                "or proceed to the nearest emergency department immediately."
-            )
-            assistant_summary_msg = (
-                "⚠️ Immediate medical attention required: Potential emergency symptoms were detected. "
-                "Please contact emergency services or proceed to the nearest emergency department immediately."
-            )
-        elif is_uncertain:
-            session.status = TriageSessionStatus.ESCALATED
-            needs_escalation = True
-            guidance = (
-                "Some clinical presentation factors remain uncertain or require closer evaluation. "
-                "In-person medical review is advised to ensure safe care navigation."
-            )
-            assistant_summary_msg = (
-                f"Thank you for sharing your symptoms. Because some aspects of your presentation require "
-                f"closer medical evaluation, we have routed you to {spec_name} for direct clinical review. "
-                f"{guidance}"
-            )
-        elif stop_reason == "PATIENT_DECLINED":
-            session.status = TriageSessionStatus.COMPLETED
-            guidance = (
-                "You requested to conclude the intake questions. Routine outpatient care navigation has been provided."
-            )
-            assistant_summary_msg = (
-                f"We have noted your request to conclude the questions. Based on the information gathered so far, "
-                f"we have routed your care to {spec_name}. {guidance}"
-            )
-        elif stop_reason in ("INTERACTION_LIMIT_REACHED", "MAX_CONVERSATION_TURNS_REACHED"):
-            session.status = TriageSessionStatus.COMPLETED
-            guidance = (
-                "The conversational intake boundary was reached. In-person clinical consultation is recommended."
-            )
-            assistant_summary_msg = (
-                f"We have reached the conversation limit for this intake session. Based on your reported symptoms, "
-                f"we have routed you to {spec_name} for direct physician consultation."
-            )
-        elif stop_reason in ("INSUFFICIENT_INFORMATION", "EXHAUSTED_DISCRIMINATIVE_QUESTIONS") and needs_escalation:
-            session.status = TriageSessionStatus.ESCALATED
-            guidance = (
-                "Intake concluded with limited clinical information. Comprehensive in-person evaluation is recommended."
-            )
-            assistant_summary_msg = (
-                f"Thank you for your responses. Because limited clinical detail was available, "
-                f"we have routed you to {spec_name} for a full in-person evaluation."
-            )
-        else:
-            session.status = TriageSessionStatus.COMPLETED
-            if urgency == TriageUrgency.HIGH:
-                guidance = (
-                    "Based on your responses, prompt outpatient clinical evaluation is recommended. "
-                    "Please schedule an urgent appointment with the appropriate clinical specialty. "
-                    "Absence of red-flag symptoms does not guarantee safety; if your condition worsens, seek immediate emergency care."
-                )
-            elif urgency == TriageUrgency.MODERATE:
-                guidance = (
-                    "Based on your responses, timely outpatient clinical evaluation is recommended. "
-                    "Please schedule an appointment with the appropriate clinical specialty."
-                )
-            else:
-                guidance = (
-                    "Based on your responses, routine care navigation is recommended. "
-                    "Please schedule an appointment with the appropriate clinical specialty."
-                )
-            assistant_summary_msg = (
-                f"Thank you for answering our clinical intake questions. Based on the symptoms and information "
-                f"you provided, we have routed your care to {spec_name} with {urgency.value} urgency. "
-                f"{guidance}"
-            )
-
-        session.completed_at = now
-
-        # 3. Build Physician Pre-Consultation Intake Report
-        full_report = self._build_pre_consultation_report(
-            session=session,
-            state=state,
-            urgency=urgency,
-            specialty_name=spec_name,
-            guidance=guidance,
-        )
-
-        # 4. Create Assessment
-        assessment = TriageAssessment(
-            triage_session_id=session.id,
-            urgency=urgency,
-            confidence=confidence,
-            needs_escalation=needs_escalation,
-            red_flag_detected=False,
-            red_flag_codes=[],
-            recommended_specialty_id=specialty.id if specialty else None,
-            rationale=full_report,
-            assessed_at=now,
+        urgency, confidence, _ = self._calculate_acuity_and_urgency(state, stop_reason)
+        disposition = TriageDisposition.HUMAN_REVIEW_REQUIRED
+        specialty = None
+        if state.emergency_detected:
+            disposition = TriageDisposition.EMERGENCY_ESCALATION
+        elif not (needs_escalation or state.requires_human_review or state.unresolved_critical
+                  or stop_reason == "PATIENT_DECLINED"
+                  or confidence < TriageService.CONFIDENCE_THRESHOLD):
+            specialty = self._determine_specialty(state)
+            if specialty:
+                disposition = TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED
+        session.apply_disposition(disposition)
+        assessment = session.assessment
+        if assessment is None:
+            assessment = TriageAssessment(id=str(uuid4()), triage_session_id=session.id)
+        assessment.urgency = urgency
+        assessment.confidence = confidence
+        assessment.needs_escalation = disposition != TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED
+        assessment.red_flag_detected = disposition == TriageDisposition.EMERGENCY_ESCALATION
+        assessment.red_flag_codes = state.safety_flags if assessment.red_flag_detected else []
+        assessment.recommended_specialty = specialty
+        assessment.recommended_specialty_id = specialty.id if specialty else None
+        assessment.assessed_at = session.completed_at
+        guidance = assessment_response(assessment, disposition, rationale="").guidance
+        assessment.rationale = self._build_pre_consultation_report(
+            session, state, urgency, specialty.name if specialty else "No automated specialty", guidance,
         )
         self.db.add(assessment)
-        self.db.add(session)
-
-        # 5. Generate Safe Patient-Facing Completion Message (Zero Disease Claims)
-        assistant_summary_msg = (
-            f"Thank you for answering our clinical intake questions. Based on the symptoms and information "
-            f"you provided, we have routed your care to {spec_name} with {urgency.value} urgency. "
-            f"{guidance}"
-        )
-
-        triage_repo.add_message(
-            db=self.db,
-            session_id=session.id,
-            sender="patient",
-            content=patient_message_text,
-            turn_index=turn_count,
-            extracted_evidence=json.dumps(extracted_data),
-        )
-
-        triage_repo.add_message(
-            db=self.db,
-            session_id=session.id,
-            sender="assistant",
-            content=assistant_summary_msg,
-            turn_index=turn_count,
-            extracted_evidence=json.dumps({
-                "stop_reason": stop_reason,
-                "urgency": urgency.value,
-                "specialty": spec_name,
-            }),
-        )
-
-        self.db.commit()
-        self.db.refresh(assessment)
-
-        return TriageConversationalTurnResponse(
-            session_id=session.id,
-            conversation_turn=turn_count,
-            is_complete=True,
-            stop_reason=stop_reason,
-            patient_message=patient_message_text,
-            assistant_message=assistant_summary_msg,
-            extracted_evidences=extracted_data,
-            selected_question=None,
-            completeness_score=state.completeness_score,
-            uncertainty_score=round(1.0 - state.completeness_score, 2),
-            safety_flags=state.safety_flags,
-            assessment=TriageAssessmentResponse(
-                id=assessment.id,
-                triage_session_id=assessment.triage_session_id,
-                urgency=assessment.urgency,
-                confidence=assessment.confidence,
-                needs_escalation=assessment.needs_escalation,
-                red_flag_detected=assessment.red_flag_detected,
-                red_flag_codes=assessment.red_flag_codes,
-                recommended_specialty_id=specialty.id if specialty else None,
-                recommended_specialty_name=spec_name,
-                rationale=assessment.rationale,
-                guidance=guidance,
-                assessed_at=assessment.assessed_at,
-            ),
-        )
+        if specialty:
+            assistant = f"Your intake indicates {specialty.name} with {urgency.value} urgency. {guidance}"
+        else:
+            assistant = guidance
+        state.conversation_turn = turn_count
+        self._stage_turn(session, state, patient_message_text, assistant, message_id or str(uuid4()),
+                         extracted_data, {"stop_reason": stop_reason, "red_flag_codes": assessment.red_flag_codes})
+        return self._turn_response(session, state, patient_message_text, assistant, extracted_data,
+                                   stop_reason, assessment)
 
     def _determine_specialty(self, state: PatientState) -> Optional[Specialty]:
         """Maps presenting symptoms and chief complaint directly to a database Specialty.
@@ -1027,7 +886,7 @@ class ConversationalTriageOrchestrator:
             "",
             f"Patient-Reported Severity (1-10):\n  {state.patient_reported_severity if state.patient_reported_severity is not None else 'Not reported'}",
             "",
-            "Present Symptoms (Affirmed by Patient):",
+            "Present Findings Extracted from Intake:",
         ]
 
         if state.known_present_evidence:
@@ -1036,16 +895,16 @@ class ConversationalTriageOrchestrator:
                 val_str = f" (Value: {val})" if val not in (True, 1, "1") else ""
                 lines.append(f"  • [{code}] {ev_name}{val_str}")
         else:
-            lines.append("  (None specifically affirmed beyond chief complaint)")
+            lines.append("  (None recorded beyond chief complaint)")
 
         lines.extend([
             "",
-            "Explicitly Denied / Pertinent Negatives:",
+            "Pertinent Negative Findings:",
         ])
         if state.known_absent_evidence:
             for code in sorted(state.known_absent_evidence):
                 ev_name = self.evidence_provider.get_evidence_name(code)
-                lines.append(f"  • [{code}] {ev_name} (DENIED)")
+                lines.append(f"  • [{code}] {ev_name} (negative in intake)")
         else:
             lines.append("  (None recorded)")
 
@@ -1053,11 +912,15 @@ class ConversationalTriageOrchestrator:
             "",
             "Safety Screening:",
         ])
-        if state.safety_screenings:
+        if state.emergency_detected:
+            lines.append("  Confirmed emergency screening trigger.")
+        elif state.unresolved_critical:
+            lines.append("  Unresolved critical evidence requires review.")
+        elif state.safety_screenings:
             for flag, outcome in state.safety_screenings.items():
                 lines.append(f"  • {flag}: {outcome}")
         else:
-            lines.append("  • Red Flag Screening: Negative (No immediate life-threatening emergency identified during intake)")
+            lines.append("  • No confirmed emergency finding recorded by these rules")
 
         lines.extend([
             "",
@@ -1109,20 +972,25 @@ class ConversationalTriageOrchestrator:
         ]
 
         urgency = assessment.urgency if assessment else TriageUrgency.LOW
-        spec_id = assessment.recommended_specialty_id if assessment else None
-        spec_name = (
-            assessment.recommended_specialty.name
-            if (assessment and assessment.recommended_specialty)
-            else "General Medicine"
-        )
+        disposition = session.effective_disposition
+        authorized_assessment = assessment_response(assessment, disposition) if assessment else None
+        spec_id = authorized_assessment.recommended_specialty_id if authorized_assessment else None
+        spec_name = authorized_assessment.recommended_specialty_name if authorized_assessment else None
+        # Preserve the clinical narrative only when it agrees with the current decision.
+        state.emergency_detected = disposition == TriageDisposition.EMERGENCY_ESCALATION
         assessed_at = assessment.assessed_at if assessment else None
-        formatted_report = assessment.rationale if assessment else self._build_pre_consultation_report(
-            session=session,
-            state=state,
-            urgency=urgency,
-            specialty_name=spec_name,
-            guidance="In-progress intake review.",
-        )
+        if authorized_assessment and disposition == TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED:
+            formatted_report = assessment.rationale
+        else:
+            guidance = (
+                authorized_assessment.guidance if authorized_assessment else
+                EMERGENCY_GUIDANCE if state.emergency_detected else
+                HUMAN_REVIEW_GUIDANCE if disposition == TriageDisposition.HUMAN_REVIEW_REQUIRED else
+                "Intake is awaiting a decision."
+            )
+            formatted_report = self._build_pre_consultation_report(
+                session, state, urgency, spec_name or "No automated specialty", guidance,
+            )
 
         return PreConsultationReportResponse(
             session_id=session.id,
@@ -1136,8 +1004,9 @@ class ConversationalTriageOrchestrator:
             patient_reported_severity=state.patient_reported_severity,
             present_symptoms=present_list,
             absent_symptoms=absent_list,
-            unknown_symptoms=[],
-            safety_screenings=state.safety_screenings or {"Emergency Red Flag Screening": "Negative"},
+            unknown_symptoms=[self.evidence_provider.get_evidence_name(code)
+                              for code in sorted(state.unknown_evidence)],
+            safety_screenings=state.safety_screenings or {"Triage disposition": disposition.value},
             conversation_summary=(
                 f"Patient reported chief complaint: '{state.chief_complaint or 'unspecified'}'. "
                 f"Collected {len(state.known_present_evidence)} symptoms and {len(state.known_absent_evidence)} pertinent negatives."

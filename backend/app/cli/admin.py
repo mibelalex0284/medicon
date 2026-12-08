@@ -2,7 +2,9 @@ import argparse
 import logging
 import sys
 import uuid
-from typing import Optional
+from typing import Callable, Optional
+
+from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
 from app.models.hospital import Hospital
@@ -19,6 +21,8 @@ def create_admin_user(
     hospital_id: Optional[str] = None,
     phone: Optional[str] = None,
     dry_run: bool = False,
+    *,
+    session_factory: Callable[[], Session] = SessionLocal,
 ) -> bool:
     """Securely creates an authoritative initial administrator Profile in the database.
     
@@ -40,14 +44,12 @@ def create_admin_user(
         logger.error("A valid full name is required.")
         return False
 
-    db = SessionLocal()
+    db = session_factory()
     try:
         # 1. Check for duplicate email across profiles
         existing_email = db.query(Profile).filter(Profile.email == clean_email).first()
         if existing_email:
-            logger.error(
-                f"A profile with email '{clean_email}' already exists (role={existing_email.role.value})."
-            )
+            logger.error("A profile with the requested email already exists.")
             return False
 
         # 2. Check for duplicate auth user ID
@@ -55,24 +57,18 @@ def create_admin_user(
             db.query(Profile).filter(Profile.auth_user_id == effective_auth_id).first()
         )
         if existing_auth:
-            logger.error(
-                f"A profile linked to auth user ID '{effective_auth_id}' already exists."
-            )
+            logger.error("A profile with the requested authentication identity already exists.")
             return False
 
         # 3. Verify hospital ID if specified
         if hospital_id:
             hosp = db.query(Hospital).filter(Hospital.id == hospital_id.strip()).first()
             if not hosp:
-                logger.error(f"Hospital with ID '{hospital_id}' does not exist.")
+                logger.error("The requested hospital does not exist.")
                 return False
 
         if dry_run:
             logger.info("[DRY-RUN] Verification successful. No database records were written.")
-            logger.info(
-                f"[DRY-RUN] Plan: Profile(email='{clean_email}', name='{clean_name}', "
-                f"role='{UserRole.ADMIN.value}', hospital_id='{hospital_id}')"
-            )
             return True
 
         admin_profile = Profile(
@@ -88,19 +84,11 @@ def create_admin_user(
         db.commit()
         db.refresh(admin_profile)
 
-        logger.info("Successfully provisioned initial administrator profile:")
-        logger.info(f"  Profile ID   : {admin_profile.id}")
-        logger.info(f"  Auth User ID : {admin_profile.auth_user_id}")
-        logger.info(f"  Full Name    : {admin_profile.full_name}")
-        logger.info(f"  Email        : {admin_profile.email}")
-        logger.info(f"  Role         : {admin_profile.role.value}")
-        logger.info(
-            f"  Hospital ID  : {admin_profile.hospital_id or 'Global Super-Admin (All Hospitals)'}"
-        )
+        logger.info("Initial administrator profile provisioned.")
         return True
     except Exception as e:
         db.rollback()
-        logger.error(f"Failed to provision administrator profile: {str(e)}")
+        logger.error("Failed to provision administrator profile (%s).", type(e).__name__)
         return False
     finally:
         db.close()

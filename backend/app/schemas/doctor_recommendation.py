@@ -3,9 +3,11 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from app.models.triage_assessment import TriageUrgency
 from app.schemas.doctor import DoctorResponse
+from app.models.triage_session import TriageDisposition
+from app.schemas.triage import TriageNavigationRequest
 
 
-class DoctorRecommendationRequest(BaseModel):
+class DoctorRecommendationRequest(TriageNavigationRequest):
     """Payload for requesting explainable doctor recommendations."""
 
     hospital_id: Optional[str] = Field(
@@ -13,9 +15,6 @@ class DoctorRecommendationRequest(BaseModel):
     )
     specialty_id: Optional[str] = Field(
         None, description="Direct clinical specialty ID to match."
-    )
-    triage_session_id: Optional[str] = Field(
-        None, description="Associated completed triage session ID to derive recommended specialty."
     )
     consultation_mode: Optional[str] = Field(
         None, description="Requested mode: 'in_person', 'teleconsultation', or 'both'."
@@ -108,5 +107,8 @@ class DoctorRecommendationResponse(BaseModel):
     is_emergency_escalation: bool = False
     escalation_notice: Optional[str] = None
     urgency: Optional[TriageUrgency] = None
+    disposition: Optional[TriageDisposition] = None
+    triage_assessment_id: Optional[str] = None
+    triage_revision: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)

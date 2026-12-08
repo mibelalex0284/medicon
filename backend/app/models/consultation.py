@@ -111,6 +111,10 @@ class Consultation(Base, TimestampMixin):
         return None
 
     @property
+    def triage_session_id(self) -> Optional[str]:
+        return self.appointment.triage_session_id if self.appointment else None
+
+    @property
     def chief_complaint(self) -> Optional[str]:
         if self.appointment and self.appointment.reason:
             return self.appointment.reason

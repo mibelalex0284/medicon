@@ -1,3 +1,17 @@
+import os
+
+# Set before importing application configuration or constructing any engine.
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["ENVIRONMENT"] = "development"
+os.environ["DEBUG"] = "false"
+os.environ["SUPABASE_URL"] = "https://phase05-test.invalid"
+os.environ["SUPABASE_JWKS_URL"] = "https://phase05-test.invalid/auth/v1/.well-known/jwks.json"
+os.environ["SUPABASE_ANON_KEY"] = "phase05-test-only-anon"
+os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "placeholder"
+os.environ["SUPABASE_JWT_SECRET"] = " "
+if os.getenv("RUN_LIVE_GEMINI_TESTS", "").strip().lower() not in {"1", "true"}:
+    os.environ["GEMINI_API_KEY"] = "your-gemini-api-key-here"
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine

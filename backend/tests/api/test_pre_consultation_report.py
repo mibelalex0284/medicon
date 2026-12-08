@@ -8,7 +8,7 @@ from app.models.profile import UserRole
 from app.models.specialty import Specialty
 from app.models.triage_assessment import TriageAssessment, TriageUrgency
 from app.models.triage_message import TriageMessage
-from app.models.triage_session import TriageSession, TriageSessionStatus
+from app.models.triage_session import TriageDisposition, TriageSession, TriageSessionStatus
 from app.schemas.patient import PatientCreate
 from app.schemas.profile import ProfileCreate
 from app.services.patient_service import patient_service
@@ -118,6 +118,7 @@ def completed_triage_session(db_session: Session):
     session = TriageSession(
         patient_id=patient.id,
         status=TriageSessionStatus.COMPLETED,
+        disposition=TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
         original_input="I have had a persistent dry cough and fatigue for three days",
         confirmed_input="Dry cough for 3 days, no fever, no eye irritation",
         started_at=now - datetime.timedelta(minutes=15),
@@ -245,6 +246,7 @@ def test_get_pre_consultation_report_success(
 def test_get_pre_consultation_report_authorization(
     client: TestClient,
     completed_triage_session: TriageSession,
+    db_session: Session,
     patient_headers: dict,
     other_patient_headers: dict,
     doctor_headers: dict,
@@ -255,8 +257,8 @@ def test_get_pre_consultation_report_authorization(
     - Other patient cannot retrieve patient-123's report (HTTP 403)
     - Cross-hospital doctor cannot retrieve the report (HTTP 403)
     - Cross-hospital admin cannot retrieve the report (HTTP 403)
-    - Same-hospital doctor can retrieve the report (HTTP 200)
-    - Same-hospital admin can retrieve the report (HTTP 200)
+    - Same-hospital clinician needs an active care relationship
+    - Hospital membership alone never authorizes the report
     - Unauthenticated user cannot retrieve the report (HTTP 401)
     """
     from app.core.security import create_access_token
@@ -292,21 +294,37 @@ def test_get_pre_consultation_report_authorization(
     assert res_cross_admin.status_code == 403
     assert res_cross_admin.json()["error"]["code"] == "FORBIDDEN_REPORT_ACCESS"
 
-    # 4. Same-hospital doctor (hospital hosp-001) -> 200
+    # 4. Same-hospital doctor without an encounter -> 403
     res_doctor = client.get(
         f"/api/v1/triage/sessions/{session_id}/report",
         headers=doctor_headers,
     )
-    assert res_doctor.status_code == 200
-    assert res_doctor.json()["session_id"] == session_id
+    assert res_doctor.status_code == 403
 
-    # 5. Same-hospital admin (hospital hosp-001) -> 200
+    from app.models.appointment import Appointment
+    from app.models.doctor import Doctor
+    from app.models.profile import Profile
+
+    profile = db_session.query(Profile).filter_by(auth_user_id="doctor-456").one()
+    doctor = Doctor(profile_id=profile.id, hospital_id="hosp-001", license_number="test-report")
+    db_session.add(doctor)
+    db_session.flush()
+    db_session.add(Appointment(
+        doctor_id=doctor.id, patient_id=completed_triage_session.patient_id, hospital_id="hosp-001",
+        appointment_date=datetime.date.today(), scheduled_start=datetime.time(10),
+        scheduled_end=datetime.time(10, 30), triage_session_id=session_id,
+    ))
+    db_session.commit()
+    res_assigned = client.get(f"/api/v1/triage/sessions/{session_id}/report", headers=doctor_headers)
+    assert res_assigned.status_code == 200
+    assert res_assigned.json()["session_id"] == session_id
+
+    # 5. Same-hospital admin without an approved purpose -> 403
     res_admin = client.get(
         f"/api/v1/triage/sessions/{session_id}/report",
         headers=admin_headers,
     )
-    assert res_admin.status_code == 200
-    assert res_admin.json()["session_id"] == session_id
+    assert res_admin.status_code == 403
 
     # 6. Unauthenticated caller -> 401
     res_unauth = client.get(f"/api/v1/triage/sessions/{session_id}/report")

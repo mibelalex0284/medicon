@@ -1,10 +1,16 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, status
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from app.core.dependencies import AuthenticatedUser, get_current_user, require_patient
 from app.core.exceptions import ForbiddenError
 from app.db.session import get_db
 from app.repositories.triage_repository import triage_repo
+from app.repositories.patient_repository import patient_repo
+from app.models.appointment import Appointment, AppointmentStatus
+from app.models.doctor import Doctor
+from app.models.consultation import Consultation, ConsultationStatus
+from app.models.triage_session import TriageSession
 from app.schemas.triage import (
     PreConsultationReportResponse,
     TriageAnswerCreate,
@@ -20,8 +26,16 @@ from app.schemas.triage import (
 )
 from app.services.triage.orchestrator import ConversationalTriageOrchestrator
 from app.services.triage_service import triage_service
+from app.services.triage_safety import assessment_response
 
 router = APIRouter(tags=["Triage"])
+
+
+def session_response(session: TriageSession) -> TriageSessionResponse:
+    details = TriageSessionResponse.model_validate(session)
+    if session.assessment:
+        details.assessment = assessment_response(session.assessment, session.effective_disposition)
+    return details
 
 
 @router.post(
@@ -39,7 +53,7 @@ def create_triage_session(
     session = triage_service.create_session(
         db, session_in, actor_auth_user_id=current_user.id
     )
-    return session
+    return session_response(session)
 
 
 @router.get(
@@ -54,7 +68,7 @@ def get_triage_session(
 ) -> TriageSessionResponse:
     session = triage_service.get_session(db, session_id)
     triage_service._assert_patient_ownership(db, session, current_user.id)
-    return session
+    return session_response(session)
 
 
 @router.post(
@@ -69,9 +83,9 @@ def confirm_triage_input(
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(require_patient),
 ) -> TriageSessionResponse:
-    return triage_service.confirm_input(
+    return session_response(triage_service.confirm_input(
         db, session_id, confirm_in, actor_auth_user_id=current_user.id
-    )
+    ))
 
 
 @router.get(
@@ -122,34 +136,8 @@ def assess_triage_session(
     assessment = triage_service.assess_session(
         db, session_id, actor_auth_user_id=current_user.id
     )
-    # Generate navigation guidance string
-    guidance = (
-        "Emergency warning signs were detected. Seek urgent medical attention or proceed to the nearest emergency department immediately."
-        if assessment.red_flag_detected
-        else (
-            "Some clinical presentation factors remain uncertain. In-person clinical evaluation is advised."
-            if assessment.needs_escalation
-            else "Standard outpatient presentation suitable for routine scheduling."
-        )
-    )
-    return TriageAssessmentResponse(
-        id=assessment.id,
-        triage_session_id=assessment.triage_session_id,
-        urgency=assessment.urgency,
-        confidence=assessment.confidence,
-        needs_escalation=assessment.needs_escalation,
-        red_flag_detected=assessment.red_flag_detected,
-        red_flag_codes=assessment.red_flag_codes,
-        recommended_specialty_id=assessment.recommended_specialty_id,
-        recommended_specialty_name=(
-            assessment.recommended_specialty.name
-            if assessment.recommended_specialty
-            else "General Medicine"
-        ),
-        rationale=assessment.rationale,
-        guidance=guidance,
-        assessed_at=assessment.assessed_at,
-    )
+    session = triage_service.get_session(db, session_id)
+    return assessment_response(assessment, session.effective_disposition)
 
 
 @router.post(
@@ -169,6 +157,7 @@ def process_triage_message(
     return orchestrator.process_patient_turn(
         session_id=session_id,
         patient_message_text=message_in.content,
+        request_id=str(message_in.request_id) if message_in.request_id else None,
         actor_auth_user_id=current_user.id,
     )
 
@@ -203,28 +192,31 @@ def get_pre_consultation_report(
     session = triage_service.get_session(db, session_id)
     if current_user.is_patient:
         triage_service._assert_patient_ownership(db, session, current_user.id)
-    elif current_user.is_doctor or current_user.is_admin:
+    elif current_user.is_doctor:
         patient = session.patient or patient_repo.get(db, session.patient_id)
-        patient_hospital_id = (
-            patient.profile.hospital_id
-            if (patient and patient.profile)
-            else None
-        )
-        user_hospital_id = current_user.hospital_id
-        if (
-            not patient_hospital_id
-            or not user_hospital_id
-            or str(patient_hospital_id) != str(user_hospital_id)
-        ):
-            raise ForbiddenError(
-                message="Access forbidden: user and patient must belong to the same hospital",
-                code="FORBIDDEN_REPORT_ACCESS",
+        relationship = (
+            db.query(Appointment.id)
+            .join(Doctor, Appointment.doctor_id == Doctor.id)
+            .filter(
+                Doctor.profile_id == current_user.profile_id,
+                Doctor.is_active.is_(True),
+                Doctor.hospital_id == current_user.hospital_id,
+                Appointment.patient_id == session.patient_id,
+                Appointment.hospital_id == current_user.hospital_id,
+                Appointment.status.in_([AppointmentStatus.BOOKED, AppointmentStatus.CONFIRMED]),
+                or_(
+                    Appointment.triage_session_id == session.id,
+                    Appointment.consultation.has(Consultation.status == ConsultationStatus.IN_PROGRESS),
+                ),
             )
-    else:
-        raise ForbiddenError(
-            message="Access forbidden to triage report",
-            code="FORBIDDEN_REPORT_ACCESS",
+            .first()
         )
+        if not (patient and patient.profile and current_user.hospital_id
+                and patient.profile.hospital_id == current_user.hospital_id and relationship):
+            raise ForbiddenError(message="Access to this report requires an active care relationship",
+                                 code="FORBIDDEN_REPORT_ACCESS")
+    else:
+        raise ForbiddenError(message="Access forbidden to triage report", code="FORBIDDEN_REPORT_ACCESS")
     orchestrator = ConversationalTriageOrchestrator(db=db)
     return orchestrator.get_pre_consultation_report(session_id)
 

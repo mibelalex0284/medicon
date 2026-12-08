@@ -21,4 +21,5 @@ tests/
 # Large archives and local backups
 *.zip
 *.tar.gz
-ml/archive/
+ml/
+research/

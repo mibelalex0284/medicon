@@ -1,0 +1,9 @@
+﻿# Frontend and provider safety
+
+Findings SAFE-01, SAFE-02 and SAFE-04. The old UI treated any safety flag as an emergency, restored terminal behavior from multiple legacy fields, and offered automated matching after quota exhaustion.
+
+Triage now renders from the canonical disposition on both turn and refresh. Clarification leaves the composer open, confirmed emergencies show emergency guidance, and human review offers contact with a healthcare professional and blocks automated routing. Only outpatient permission enables existing matching. A failed refresh retains the session identity and fails closed. Uncommitted turns visibly identify unsaved guidance. The stable request UUID survives retry in the active browser page. The Find Care demo microphone was removed because it fabricated symptom text.
+
+The deterministic text gate executes before provider calls. Exceptions or malformed output cannot authorize navigation. Critical ambiguity encountered during provider failure is persisted with a human-review outcome. A generic failure without critical ambiguity can preserve the current in-progress decision and return an inconclusive 503. A missing evidence catalog produces human review even if an adapter could have suggested a routine response. An unsupported completion cannot skip the ordinary minimum.
+
+Files include src/app/patient/{triage,find-care,doctors}/page.tsx, src/services/triage and services/triage/{orchestrator,stopping_policy}.py. The response includes persisted, disposition and revision fields. No audio APIs or clinical Malayalam rules were added. Node tests verify disposition presentation, concerned-text handoff and linkage, with backend failure and restart tests reported in [test results](08_TEST_RESULTS.md). Browser, real quota/timeout, and clinical review remain external verification items.

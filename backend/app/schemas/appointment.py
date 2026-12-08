@@ -2,6 +2,7 @@ from datetime import date, datetime, time
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.models.appointment import AppointmentStatus
+from app.schemas.triage import TriageNavigationRequest
 
 
 class AvailableSlot(BaseModel):
@@ -39,7 +40,7 @@ class AppointmentBase(BaseModel):
         return self
 
 
-class AppointmentCreate(AppointmentBase):
+class AppointmentCreate(AppointmentBase, TriageNavigationRequest):
     pass
 
 
@@ -49,6 +50,9 @@ class AppointmentUpdate(BaseModel):
 
 
 class AppointmentResponse(AppointmentBase):
+    triage_session_id: Optional[str] = None
+    triage_assessment_id: Optional[str] = None
+    triage_revision: Optional[int] = None
     id: str
     status: AppointmentStatus
     created_at: datetime

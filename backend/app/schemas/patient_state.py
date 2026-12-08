@@ -60,6 +60,11 @@ class PatientState(BaseModel):
     unanswered_questions: List[str] = Field(default_factory=list)
     corrections: List[str] = Field(default_factory=list)
     contradictions: List[str] = Field(default_factory=list)
+    critical_ambiguities: List[dict] = Field(default_factory=list)
+
+    @property
+    def unresolved_critical(self) -> List[dict]:
+        return [item for item in self.critical_ambiguities if not item["resolved"]]
 
     def __init__(self, **data: Any):
         if "patient_reported_severity" in data and "symptom_severity" not in data:
@@ -85,6 +90,13 @@ class PatientState(BaseModel):
     @patient_reported_severity.setter
     def patient_reported_severity(self, val: Optional[int]) -> None:
         self.symptom_severity = val
+
+    def is_resolved(self, evidence_id: str) -> bool:
+        base_id = evidence_id.split("_@_")[0]
+        return any(
+            code.split("_@_")[0] == base_id
+            for code in (*self.known_present_evidence, *self.known_absent_evidence)
+        )
 
     def is_known(self, evidence_id: str) -> bool:
         base_id = evidence_id.split("_@_")[0]

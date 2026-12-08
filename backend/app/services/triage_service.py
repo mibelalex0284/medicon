@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 import re
 from typing import Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 from app.core.exceptions import (
+    ConflictError,
     ForbiddenError,
     InvalidStateTransitionError,
     NotFoundError,
@@ -11,17 +13,16 @@ from app.models.specialty import Specialty
 from app.models.triage_answer import TriageAnswer
 from app.models.triage_assessment import TriageAssessment, TriageUrgency
 from app.models.triage_question import TriageQuestion
-from app.models.triage_session import TriageSession, TriageSessionStatus
+from app.models.triage_session import TriageDisposition, TriageSession, TriageSessionStatus
 from app.repositories.patient_repository import patient_repo
 from app.repositories.specialty_repository import specialty_repo
 from app.repositories.triage_repository import triage_repo
+from app.schemas.patient_state import PatientState
+from app.services.triage_safety import CLARIFICATION_CUES, note_ambiguity
 from app.schemas.triage import (
     TriageAnswerCreate,
-    TriageAssessmentResponse,
-    TriageQuestionResponse,
     TriageSessionConfirm,
     TriageSessionCreate,
-    TriageSessionResponse,
 )
 
 
@@ -105,7 +106,7 @@ class TriageService:
             status=TriageSessionStatus.IN_PROGRESS,
         )
         db.add(session)
-        db.commit()
+        TriageService._commit(db)
         db.refresh(session)
         return session
 
@@ -132,9 +133,10 @@ class TriageService:
                 code="SESSION_NOT_IN_PROGRESS",
             )
 
+        TriageService._require_questionnaire(session)
         session.confirmed_input = obj_in.confirmed_input.strip()
         db.add(session)
-        db.commit()
+        TriageService._commit(db)
         db.refresh(session)
         return session
 
@@ -163,6 +165,8 @@ class TriageService:
                 code="SESSION_NOT_IN_PROGRESS",
             )
 
+        TriageService._require_questionnaire(session)
+
         # Validate question exists
         question = triage_repo.get_question_by_id(db, obj_in.question_id)
         if not question:
@@ -171,12 +175,17 @@ class TriageService:
                 code="QUESTION_NOT_FOUND",
             )
 
-        return triage_repo.add_answer(
+        session.revision += 1
+        answer = triage_repo.add_answer(
             db,
             session_id=session_id,
             question_id=obj_in.question_id,
             answer_value=obj_in.answer_value,
+            commit=False,
         )
+        TriageService._commit(db)
+        db.refresh(answer)
+        return answer
 
     @staticmethod
     def assess_session(
@@ -187,68 +196,57 @@ class TriageService:
 
         if session.assessment:
             return session.assessment
+        TriageService._require_questionnaire(session)
+        if session.effective_disposition != TriageDisposition.IN_PROGRESS:
+            raise ConflictError(message="This triage session cannot be reassessed through the questionnaire.", code="TRIAGE_NAVIGATION_BLOCKED")
 
         now = datetime.now(timezone.utc)
         answers = triage_repo.get_session_answers(db, session_id)
         input_text = (session.confirmed_input or session.original_input).lower()
 
         # Step 1: Deterministic Red-Flag Screening
-        red_flags_fired = TriageService._screen_red_flags(input_text, answers)
+        red_flags_fired, uncertain = TriageService._screen_red_flags_detailed(input_text, answers)
+        critical = set(uncertain)
+        for code, cue in CLARIFICATION_CUES.items():
+            if re.search(cue, input_text) and not re.search(r"\b(?:no|not|without|denies)\b[^.!?]{0,25}" + cue, input_text):
+                critical.add(code)
+        if critical and not red_flags_fired:
+            state = PatientState(
+                session_id=session.id, patient_id=session.patient_id,
+                chief_complaint=input_text, conversation_turn=0,
+            )
+            for code in sorted(critical):
+                note_ambiguity(state, code, session.id, input_text)
+                state.critical_ambiguities[-1]["source_field"] = "confirmed_input"
+                state.critical_ambiguities[-1]["decision"] = TriageDisposition.HUMAN_REVIEW_REQUIRED.value
+            session.critical_ambiguities = state.critical_ambiguities
 
         if red_flags_fired:
-            # Red flag detected: Immediately force HIGH urgency and escalation
-            urgency = TriageUrgency.HIGH
-            confidence = 1.0
+            urgency, confidence = TriageUrgency.HIGH, 1.0
             needs_escalation = True
-            session.status = TriageSessionStatus.ESCALATED
-            session.completed_at = now
             rationale = (
                 f"Emergency red-flag indicators detected: [{', '.join(red_flags_fired)}]. "
                 "Immediate medical escalation is required."
             )
-            guidance = (
-                "Emergency warning signs were detected. Seek urgent medical attention "
-                "or proceed to the nearest emergency facility immediately."
-            )
         else:
-            # Step 2: Controlled Urgency & Uncertainty Calculation
-            urgency, confidence, rationale = TriageService._calculate_urgency_and_confidence(
-                input_text, answers
-            )
-            # Step 3: Uncertainty & Abstention check
+            urgency, confidence, rationale = TriageService._calculate_urgency_and_confidence(input_text, answers)
             needs_escalation = confidence < TriageService.CONFIDENCE_THRESHOLD
-            if needs_escalation:
-                guidance = (
-                    "Some clinical presentation factors remain uncertain. "
-                    "In-person medical evaluation is advised to ensure safe care navigation."
-                )
-            elif urgency == TriageUrgency.HIGH:
-                guidance = (
-                    "Based on your responses, prompt outpatient clinical evaluation is recommended. "
-                    "Please schedule an urgent appointment with the appropriate clinical specialty. "
-                    "Absence of red-flag symptoms does not guarantee safety; if your condition worsens, seek immediate emergency care."
-                )
-            elif urgency == TriageUrgency.MODERATE:
-                guidance = (
-                    "Based on your responses, timely outpatient clinical evaluation is recommended. "
-                    "Please schedule an appointment with the appropriate clinical specialty."
-                )
-            else:
-                guidance = (
-                    "Based on your responses, routine care navigation is recommended. "
-                    "Please schedule an appointment with the appropriate clinical specialty."
-                )
-            session.status = TriageSessionStatus.COMPLETED
-            session.completed_at = now
 
-        # Step 4: Specialty Routing
-        recommended_specialty = TriageService._determine_specialty(db, input_text, answers)
+        recommended_specialty = None
+        if red_flags_fired:
+            disposition = TriageDisposition.EMERGENCY_ESCALATION
+        else:
+            if not (needs_escalation or critical):
+                recommended_specialty = TriageService._determine_specialty(db, input_text, answers)
+            disposition = (TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED if recommended_specialty
+                           else TriageDisposition.HUMAN_REVIEW_REQUIRED)
+        session.apply_disposition(disposition)
 
         assessment = TriageAssessment(
             triage_session_id=session.id,
             urgency=urgency,
             confidence=round(confidence, 2),
-            needs_escalation=needs_escalation,
+            needs_escalation=disposition != TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
             red_flag_detected=bool(red_flags_fired),
             recommended_specialty_id=recommended_specialty.id if recommended_specialty else None,
             rationale=rationale,
@@ -258,9 +256,25 @@ class TriageService:
 
         db.add(assessment)
         db.add(session)
-        db.commit()
+        TriageService._commit(db)
         db.refresh(assessment)
         return assessment
+
+    @staticmethod
+    def _require_questionnaire(session: TriageSession) -> None:
+        if session.messages:
+            raise ConflictError(
+                message="Continue this intake in its existing conversation.",
+                code="TRIAGE_CONVERSATION_ACTIVE",
+            )
+
+    @staticmethod
+    def _commit(db: Session) -> None:
+        try:
+            db.commit()
+        except StaleDataError:
+            db.rollback()
+            raise ConflictError(message="Triage changed. Refresh before retrying.", code="TRIAGE_REVISION_CONFLICT") from None
 
     @classmethod
     def _screen_red_flags_detailed(

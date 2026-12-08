@@ -126,6 +126,11 @@ class TriageStoppingPolicy:
         if state.emergency_detected:
             return True, StoppingReason("EMERGENCY_RED_FLAG"), True
 
+        if state.unresolved_critical:
+            if state.declined_to_continue or state.conversation_turn >= self.max_turns or state.requires_human_review:
+                return True, StoppingReason("UNCERTAINTY_HUMAN_REVIEW"), True
+            return False, None, False
+
         # Rule 2: Patient explicitly declined to continue
         if state.declined_to_continue:
             needs_esc = state.completeness_score < 0.45
@@ -154,8 +159,16 @@ class TriageStoppingPolicy:
             Tuple of (should_stop: bool, reason: StoppingReason, needs_escalation: bool)
         """
         # Hard Rule 1: Emergency detected (Red Flag hard gate)
-        if state.emergency_detected or (proposal and proposal.status == AdaptiveQuestionStatus.ESCALATE):
+        if state.emergency_detected:
             return True, StoppingReason("EMERGENCY_RED_FLAG"), True
+
+        if state.unresolved_critical:
+            stop = state.declined_to_continue or state.conversation_turn >= self.max_turns or state.requires_human_review
+            return (True, StoppingReason("UNCERTAINTY_HUMAN_REVIEW"), True) if stop else (
+                False, StoppingReason("CONTINUE"), False
+            )
+        if proposal and proposal.status == AdaptiveQuestionStatus.ESCALATE:
+            return True, StoppingReason("UNCERTAINTY_HUMAN_REVIEW"), True
 
         # Rule 2: Patient explicitly declined to continue
         if state.declined_to_continue:
@@ -175,24 +188,23 @@ class TriageStoppingPolicy:
         ):
             return True, StoppingReason("UNCERTAINTY_HUMAN_REVIEW"), True
 
-        # Rule 5: Model Explicit Sufficient Information Determination
-        if proposal and proposal.status == AdaptiveQuestionStatus.SUFFICIENT:
-            return True, StoppingReason("SUFFICIENT_INFORMATION"), False
 
         # Rule 6: Maximum conversation turns reached (Engineering interaction limit)
         if state.conversation_turn >= self.max_turns:
             needs_esc = state.completeness_score < 0.55
             return True, StoppingReason("INTERACTION_LIMIT_REACHED"), needs_esc
 
-        # Rule 7: Core Clinical Intake Sufficient for Care Navigation
-        # If at least min_turns completed and core intake is sufficiently complete
+        # Rule 7: A model completion proposal cannot bypass the ordinary minimum.
         answered_count = len(state.known_present_evidence) + len(state.known_absent_evidence)
-        if state.conversation_turn >= self.min_turns:
-            if state.completeness_score >= self.min_completeness or (
-                state.chief_complaint and state.symptom_duration and (answered_count >= 2 or state.symptom_severity is not None)
-            ):
-                if next_question is None:
-                    return True, StoppingReason("SUFFICIENT_INFORMATION"), False
+        sufficient = state.conversation_turn >= self.min_turns and (
+            state.completeness_score >= self.min_completeness
+            or (state.chief_complaint and state.symptom_duration
+                and (answered_count >= 2 or state.symptom_severity is not None))
+        )
+        if next_question is None and sufficient:
+            return True, StoppingReason("SUFFICIENT_INFORMATION"), False
+        if proposal and proposal.status == AdaptiveQuestionStatus.SUFFICIENT:
+            return True, StoppingReason("UNCERTAINTY_HUMAN_REVIEW"), True
 
         # Rule 8: No further relevant unanswered questions available
         if next_question is None:

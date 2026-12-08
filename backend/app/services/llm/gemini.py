@@ -426,7 +426,7 @@ def log_gemini_metric(
 
         logger.info(f"[GEMINI_METRIC] {json.dumps(metric, default=str)}")
     except Exception as metric_err:
-        logger.debug(f"Failed to log Gemini metric: {metric_err}")
+        logger.debug("Failed to log Gemini metric (%s)", type(metric_err).__name__)
 
 
 def _extract_token_counts(
@@ -686,7 +686,7 @@ class GeminiProvider:
                 if hasattr(self._client, "close"):
                     self._client.close()
             except Exception as exc:
-                logger.debug(f"Error while closing Gemini client: {exc}")
+                logger.debug("Error while closing Gemini client (%s)", type(exc).__name__)
             finally:
                 self._client = None
 
@@ -730,7 +730,7 @@ class GeminiProvider:
             "6. CONTROLLED VOCABULARY: Map symptoms strictly to known DDXPlus evidence codes.\n"
             f"   Reference dictionary: {vocab_guide}\n"
             "   CRITICAL: Do NOT invent arbitrary or fictitious evidence codes.\n"
-            "7. Output MUST strictly conform to the ExtractedEvidenceResult schema.\n"
+            "7. Include a verbatim source_quote from the current patient message for each finding, and record temporality when stated. Use AMBIGUOUS or CONTRADICTORY when appropriate. Output MUST conform to the ExtractedEvidenceResult schema.\n"
             "8. CORRECTIONS & CONTRADICTIONS: If the patient corrects a previous statement (e.g. 'Actually I do not have a fever', 'Correction, my pain is in my knee, not back', 'I made a mistake earlier'), "
             "   extract the corrected status explicitly (e.g. mark fever as ABSENT) and record the correction note in the 'corrections' list.\n"
             "9. DECLINED TO CONTINUE: If the patient explicitly states they decline to answer further questions, want to stop, or refuse further questions (e.g. 'stop asking', 'no more questions', 'I don't want to answer', 'skip', 'just find me a doctor'), "
@@ -823,7 +823,7 @@ class GeminiProvider:
                         validated_items.append(item)
                     else:
                         logger.warning(
-                            f"Rejected unverified evidence code invented by LLM: {item.evidence_code}"
+                            "Rejected an unverified model evidence code"
                         )
                 result.items = validated_items
 
@@ -853,7 +853,7 @@ class GeminiProvider:
                 err_finish_reason = getattr(parse_err, "finish_reason", None) or detected_finish_reason
                 logger.warning(
                     f"Gemini output parsing attempt {attempt + 1} failed "
-                    f"(finish_reason={err_finish_reason or 'NORMAL_OR_UNSPECIFIED'}): {parse_err}"
+                    f"(finish_reason={err_finish_reason or 'NORMAL_OR_UNSPECIFIED'}): {type(parse_err).__name__}"
                 )
                 if attempt < 1:
                     initial_failure_category = FAILURE_CATEGORY_MALFORMED_STRUCTURED_OUTPUT
@@ -1189,17 +1189,17 @@ class GeminiProvider:
 
                 # 5. Validation: Reject obvious truncation before question mark (e.g. '...?', dangling articles/conjunctions)
                 if phrased.endswith("...?") or "..." in phrased:
-                    logger.warning(f"Gemini phrasing rejected: detected ellipsis truncation in '{phrased}'")
+                    logger.warning("Gemini phrasing rejected: detected ellipsis truncation")
                     return controlled_question
 
                 dangling_pattern = r"\b(a|an|the|of|in|to|with|for|or|and|that|been|having)\s*\?$"
                 if re.search(dangling_pattern, phrased, re.IGNORECASE):
-                    logger.warning(f"Gemini phrasing rejected: dangling truncation detected in '{phrased}'")
+                    logger.warning("Gemini phrasing rejected: dangling truncation detected")
                     return controlled_question
 
                 # 6. Safety check: must not diagnose or prescribe
                 if is_diagnostic_claim(phrased):
-                    logger.warning(f"Gemini phrasing rejected: matched diagnostic claim in '{phrased}'")
+                    logger.warning("Gemini phrasing rejected: matched diagnostic claim")
                     return controlled_question
 
                 forbidden_rx_patterns = [
@@ -1574,7 +1574,7 @@ class GeminiProvider:
                 err_finish_reason = getattr(parse_err, "finish_reason", None) or detected_finish_reason
                 logger.warning(
                     f"Gemini question proposal parsing attempt {attempt + 1} failed "
-                    f"(finish_reason={err_finish_reason or 'NORMAL_OR_UNSPECIFIED'}): {parse_err}"
+                    f"(finish_reason={err_finish_reason or 'NORMAL_OR_UNSPECIFIED'}): {type(parse_err).__name__}"
                 )
                 if attempt < 1:
                     initial_failure_category = FAILURE_CATEGORY_MALFORMED_STRUCTURED_OUTPUT

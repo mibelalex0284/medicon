@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.models.profile import UserRole
 from app.models.triage_assessment import TriageUrgency
-from app.models.triage_session import TriageSession, TriageSessionStatus
+from app.models.triage_session import TriageDisposition, TriageSession, TriageSessionStatus
 from app.ranking.constants import (
     RANKING_WEIGHTS,
     RATING_GLOBAL_PRIOR,
@@ -558,6 +558,7 @@ def test_triage_session_integration_success(db_session: Session, rec_setup_data)
         confirmed_input="Chest tightness, shortness of breath, palpitations",
         language="en",
         status=TriageSessionStatus.COMPLETED,
+        disposition=TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
     )
     db_session.add(session)
     db_session.commit()
@@ -605,6 +606,7 @@ def test_cross_patient_triage_session_access_rejected(db_session: Session, rec_s
         confirmed_input="Skin irritation and redness",
         language="en",
         status=TriageSessionStatus.COMPLETED,
+        disposition=TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
     )
     db_session.add(session)
     db_session.commit()
@@ -637,7 +639,7 @@ def test_cross_patient_triage_session_access_rejected(db_session: Session, rec_s
     with pytest.raises(ForbiddenError) as exc_info:
         doctor_recommendation_service.recommend_doctors(db_session, req, other_user)
 
-    assert "does not belong" in str(exc_info.value.message)
+    assert exc_info.value.code == "FORBIDDEN_TRIAGE_SESSION_ACCESS"
 
 
 def test_emergency_escalation_preserved(db_session: Session, rec_setup_data):
@@ -651,6 +653,7 @@ def test_emergency_escalation_preserved(db_session: Session, rec_setup_data):
         confirmed_input="Crushing chest pain radiating to arm",
         language="en",
         status=TriageSessionStatus.ESCALATED,
+        disposition=TriageDisposition.EMERGENCY_ESCALATION,
     )
     db_session.add(session)
     db_session.commit()
@@ -682,6 +685,8 @@ def test_emergency_escalation_preserved(db_session: Session, rec_setup_data):
     resp = doctor_recommendation_service.recommend_doctors(db_session, req, user)
     # Urgency must NOT be downgraded
     assert resp.status == "EMERGENCY_ESCALATION"
+    assert not resp.recommendations
+    assert resp.applied_specialty_id is None
     assert resp.is_emergency_escalation is True
     assert resp.escalation_notice is not None
     assert "EMERGENCY SAFETY NOTICE" in resp.escalation_notice
@@ -935,6 +940,7 @@ def test_scenario_i_emergency_escalation_preserved(db_session: Session, rec_setu
         confirmed_input="Severe acute crushing chest pain",
         language="en",
         status=TriageSessionStatus.ESCALATED,
+        disposition=TriageDisposition.EMERGENCY_ESCALATION,
     )
     db_session.add(session)
     db_session.commit()
@@ -965,6 +971,8 @@ def test_scenario_i_emergency_escalation_preserved(db_session: Session, rec_setu
 
     resp = doctor_recommendation_service.recommend_doctors(db_session, req, user)
     assert resp.status == "EMERGENCY_ESCALATION"
+    assert not resp.recommendations
+    assert resp.applied_specialty_id is None
     assert resp.is_emergency_escalation is True
     assert "EMERGENCY SAFETY NOTICE" in resp.escalation_notice
 
@@ -980,6 +988,7 @@ def test_high_urgency_without_emergency_allows_doctor_recommendation(db_session:
         confirmed_input="Bilateral leg pain for three days, sharp, severity 5/10, no swelling, affecting activities",
         language="en",
         status=TriageSessionStatus.COMPLETED,
+        disposition=TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
     )
     db_session.add(session)
     db_session.commit()
@@ -1090,6 +1099,7 @@ def test_low_and_moderate_urgency_pathways(db_session: Session, rec_setup_data):
             confirmed_input=f"Sample symptoms for {urg.value}",
             language="en",
             status=TriageSessionStatus.COMPLETED,
+            disposition=TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
         )
         db_session.add(session)
         db_session.commit()
@@ -1300,6 +1310,7 @@ def test_preservation_of_triage_session_context(db_session: Session, rec_setup_d
         confirmed_input="Chest tightness and irregular palpitation",
         language="en",
         status=TriageSessionStatus.COMPLETED,
+        disposition=TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED,
     )
     db_session.add(session)
     db_session.commit()
@@ -1343,7 +1354,8 @@ def test_red_flag_emergency_routing_behavior_preserved(db_session: Session, rec_
         original_input="Sudden crushing chest pain radiating to left arm",
         confirmed_input="Sudden crushing chest pain radiating to left arm",
         language="en",
-        status=TriageSessionStatus.COMPLETED,
+        status=TriageSessionStatus.ESCALATED,
+        disposition=TriageDisposition.EMERGENCY_ESCALATION,
     )
     db_session.add(session)
     db_session.commit()
@@ -1366,6 +1378,8 @@ def test_red_flag_emergency_routing_behavior_preserved(db_session: Session, rec_
     )
     resp = doctor_recommendation_service.recommend_doctors(db_session, req, user)
     assert resp.status == "EMERGENCY_ESCALATION"
+    assert not resp.recommendations
+    assert resp.applied_specialty_id is None
     assert resp.is_emergency_escalation is True
     assert "emergency" in resp.escalation_notice.lower()
 

@@ -1,0 +1,12 @@
+﻿{
+  "audited_commit": "c72b28b0fd57ac55d8b673c221426c5b2ec863c3",
+  "chief_complaint": 0.25,
+  "duration": 0.20,
+  "severity": 0.20,
+  "safety_coverage": 0.15,
+  "characterization": 0.20,
+  "partial_characterization": 0.10,
+  "ordinary_minimum_completeness": 0.65,
+  "ordinary_minimum_turns": 2,
+  "default_maximum_turns": 7
+}

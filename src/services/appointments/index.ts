@@ -19,6 +19,10 @@ export class AppointmentApiError extends Error {
 }
 
 export interface AppointmentCreateRequest {
+  navigation_source?: "triage" | "standalone";
+  triage_session_id?: string;
+  triage_assessment_id?: string;
+  triage_revision?: number;
   patient_id: string;
   doctor_id: string;
   hospital_id: string;

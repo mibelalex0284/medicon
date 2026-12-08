@@ -2,7 +2,7 @@ import datetime
 import enum
 import uuid
 from typing import TYPE_CHECKING, Optional
-from sqlalchemy import Date, Enum, ForeignKey, String, Text, Time
+from sqlalchemy import Date, Enum, ForeignKey, Integer, String, Text, Time
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
@@ -60,6 +60,9 @@ class Appointment(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
+    triage_session_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    triage_assessment_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    triage_revision: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Relationships

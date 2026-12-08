@@ -1,3 +1,4 @@
+from app.models.specialty import Specialty
 import datetime
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -27,6 +28,9 @@ def test_triage_api_end_to_end_flow(
         db_session,
         PatientCreate(profile_id=pat_prof.id, date_of_birth=datetime.date(1992, 5, 1)),
     )
+
+    db_session.add(Specialty(code="GEN", name="General Medicine"))
+    db_session.commit()
 
     # 1. Start triage session
     res_create = client.post(

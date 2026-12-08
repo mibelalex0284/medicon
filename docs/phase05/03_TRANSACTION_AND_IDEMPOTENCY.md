@@ -1,0 +1,11 @@
+﻿# Transaction and idempotency
+
+Finding SAFE-05. The former repository path committed each message separately. A failed assistant write could leave an orphaned patient message, and terminal state could commit implicitly.
+
+ConversationalTriageOrchestrator.process_patient_turn owns the commit. TriageRepository.add_message supports staging without an intermediate commit. The assistant/patient pair, evidence and safety snapshots, assessment update, disposition, revision and receipt commit together. Explicit UUID allocation allows provenance references before flush. Receipt rows have unique session/turn and session/request IDs. Request reuse validates a SHA-256 content digest, with exact replay at the current revision and conflict for mismatched content or a superseded result. Old clients can omit request_id; each such call gets a new ID and does not have client-retry deduplication.
+
+The mapper checks session versions optimistically; it does not lock a row while calling the provider. A short row lock is used when validating linked booking. The legacy message table is left intact so existing duplicate historical indices do not prevent the migration. The receipt table protects new committed turn indices. Conflict with newer intake requires refresh instead of returning stale authority.
+
+A database write failure rolls back the full turn. The response labels unsaved guidance and blocks routine navigation. If an emergency was recognized, emergency guidance survives and a separate best-effort safety-only update blocks the session when storage is recoverable. During complete database unavailability, the process cannot guarantee durable recording of the warning; linked booking cannot validate against an unavailable store. A concurrent booking already committed before an escalation is not automatically canceled.
+
+Files include models/triage_{session,message}.py, repositories/triage_repository.py, schemas/triage.py, services/triage/orchestrator.py and migration 24d87e5b981a. Verification includes synthetic write faults, idempotent replay, conflict reuse and concurrent writers on separate SQLite sessions. PostgreSQL race semantics need a disposable PostgreSQL run. See [test results](08_TEST_RESULTS.md).

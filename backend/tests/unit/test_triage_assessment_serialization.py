@@ -70,6 +70,7 @@ def test_triage_assessment_guidance_routine():
 def test_triage_session_response_serialization_with_assessment():
     session = TriageSession(
         id="sess-full",
+        revision=1,
         patient_id="pat-1",
         status=TriageSessionStatus.COMPLETED,
         original_input="Cough and fever",

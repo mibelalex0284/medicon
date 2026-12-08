@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Literal, Optional, Protocol
 from pydantic import BaseModel, Field
 
 
@@ -7,6 +7,8 @@ class EvidenceStatus(str, Enum):
     PRESENT = "PRESENT"
     ABSENT = "ABSENT"
     UNKNOWN = "UNKNOWN"
+    AMBIGUOUS = "AMBIGUOUS"
+    CONTRADICTORY = "CONTRADICTORY"
 
 
 class MeasurementItem(BaseModel):
@@ -23,6 +25,8 @@ class ExtractedEvidenceItem(BaseModel):
     evidence_code: str
     status: EvidenceStatus = EvidenceStatus.PRESENT
     value: Optional[Any] = None
+    source_quote: Optional[str] = None
+    temporality: Optional[Literal["CURRENT", "HISTORICAL", "UNSPECIFIED"]] = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 

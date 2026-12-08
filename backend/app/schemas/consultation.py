@@ -39,6 +39,7 @@ class ConsultationResponse(ConsultationBase):
     doctor_name: Optional[str] = None
     token_number: Optional[str] = None
     chief_complaint: Optional[str] = None
+    triage_session_id: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 

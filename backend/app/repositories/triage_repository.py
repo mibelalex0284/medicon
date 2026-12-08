@@ -148,7 +148,7 @@ class TriageRepository:
         return query.order_by(TriageQuestion.priority.asc()).first()
 
     def add_answer(
-        self, db: Session, session_id: str, question_id: str, answer_value: str
+        self, db: Session, session_id: str, question_id: str, answer_value: str, *, commit: bool = True
     ) -> TriageAnswer:
         answer = TriageAnswer(
             triage_session_id=session_id,
@@ -156,8 +156,9 @@ class TriageRepository:
             answer_value=answer_value.strip(),
         )
         db.add(answer)
-        db.commit()
-        db.refresh(answer)
+        if commit:
+            db.commit()
+            db.refresh(answer)
         return answer
 
     def get_session_answers(
@@ -178,6 +179,7 @@ class TriageRepository:
         content: str,
         turn_index: int = 0,
         extracted_evidence: Optional[str] = None,
+        *, commit: bool = True, message_id: Optional[str] = None,
     ) -> TriageMessage:
         message = TriageMessage(
             session_id=session_id,
@@ -186,9 +188,12 @@ class TriageRepository:
             turn_index=turn_index,
             extracted_evidence=extracted_evidence,
         )
+        if message_id is not None:
+            message.id = message_id
         db.add(message)
-        db.commit()
-        db.refresh(message)
+        if commit:
+            db.commit()
+            db.refresh(message)
         return message
 
     def get_session_messages(

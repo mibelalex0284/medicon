@@ -23,6 +23,8 @@ from app.schemas.appointment import (
     AvailableSlot,
     DoctorAvailabilityResponse,
 )
+from app.services.system_setting_service import system_setting_service
+from app.services.triage_navigation import doctor_matches_specialty, load_navigation_session, require_outpatient_navigation
 
 
 def get_hospital_timezone(hospital: Optional[object]) -> ZoneInfo:
@@ -289,6 +291,17 @@ class AppointmentService:
                 code="PATIENT_NOT_FOUND",
             )
 
+        assessment = None
+        if obj_in.is_triage_linked:
+            session = load_navigation_session(db, obj_in, patient.id, lock=True)
+            assessment = require_outpatient_navigation(session)
+            if obj_in.triage_assessment_id is None or obj_in.triage_revision is None:
+                raise ConflictError(message="Booking requires the current triage assessment and revision.",
+                                    code="TRIAGE_LINK_REQUIRED")
+            if patient.profile.hospital_id and patient.profile.hospital_id != obj_in.hospital_id:
+                raise ConflictError(message="The booking hospital does not match triage eligibility.",
+                                    code="TRIAGE_HOSPITAL_MISMATCH")
+
         # 2. Validate doctor exists (lock doctor row to serialize concurrent booking attempts)
         doctor = (
             db.query(Doctor)
@@ -306,6 +319,14 @@ class AppointmentService:
                 message="Cannot book an appointment with an inactive or deactivated physician.",
                 code="DOCTOR_INACTIVE",
             )
+
+        if assessment and not doctor_matches_specialty(doctor, assessment.recommended_specialty_id):
+            raise ConflictError(message="The doctor does not match the triage specialty.",
+                                code="TRIAGE_SPECIALTY_MISMATCH")
+
+        if assessment and not system_setting_service.get_doctor_intake_status(db, doctor.id):
+            raise ConflictError(message="The doctor is no longer accepting triage-linked bookings.",
+                                code="TRIAGE_DOCTOR_NOT_ACCEPTING")
 
         # 3. Validate hospital
         if obj_in.hospital_id != doctor.hospital_id:
@@ -372,7 +393,7 @@ class AppointmentService:
             )
 
         # 7. Create appointment
-        return appointment_repo.create(db, obj_in=obj_in)
+        return appointment_repo.create(db, obj_in=obj_in.model_dump(exclude={"navigation_source"}))
 
     @staticmethod
     def cancel_appointment(

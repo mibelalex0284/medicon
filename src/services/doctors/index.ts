@@ -5,6 +5,9 @@ export interface DoctorRecommendationRequest {
   hospital_id?: string | null;
   specialty_id?: string | null;
   triage_session_id?: string | null;
+  navigation_source?: "triage" | "standalone";
+  triage_assessment_id?: string | null;
+  triage_revision?: number | null;
   consultation_mode?: string | null;
   appointment_date?: string | null;
   preferred_doctor_id?: string | null;
@@ -121,6 +124,9 @@ export interface DoctorRecommendationItem {
 }
 
 export interface DoctorRecommendationResponse {
+  disposition?: import("@/services/triage").TriageDisposition | null;
+  triage_assessment_id?: string | null;
+  triage_revision?: number | null;
   recommendations: DoctorRecommendationItem[];
   status: "SUCCESS" | "NO_ELIGIBLE_DOCTORS" | "EMERGENCY_ESCALATION" | string;
   message: string;

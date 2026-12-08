@@ -1,13 +1,16 @@
 "use client";
 
 import React, { useState, useEffect, useRef, Suspense } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import {
   triageService,
   TriageApiError,
   TriageAssessmentResponse,
+  TriageDisposition,
   TriageMessageResponse,
 } from "@/services/triage";
+import { triagePresentation } from "@/services/triage/presentation";
+import { takeTriageDraft } from "@/services/triage/draft";
 import { EmergencyBanner } from "@/components/common/EmergencyBanner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -38,7 +41,6 @@ interface ChatMessage {
 
 function TriageChatContent() {
   const router = useRouter();
-  const searchParams = useSearchParams();
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -49,8 +51,19 @@ function TriageChatContent() {
   const [failedMessage, setFailedMessage] = useState<string | null>(null);
   const [isRetryableError, setIsRetryableError] = useState(false);
   const [isQuotaExhausted, setIsQuotaExhausted] = useState(false);
-  const [safetyAlert, setSafetyAlert] = useState<RedFlagAlert | null>(null);
-  const [isCompleted, setIsCompleted] = useState(false);
+  const [disposition, setDisposition] = useState<TriageDisposition>("IN_PROGRESS");
+  const [guidance, setGuidance] = useState("");
+  const { outpatient: isCompleted, review: requiresReview, emergency, canRespond } =
+    triagePresentation(disposition);
+  const safetyAlert: RedFlagAlert | null = emergency ? {
+    isTriggered: true,
+    title: "Critical Warning Signs Detected",
+    message: guidance || EMERGENCY_CONTACT.guidanceText,
+    actionRecommendation: EMERGENCY_CONTACT.guidanceText,
+    hotline: EMERGENCY_CONTACT.hotlineText,
+  } : null;
+  const pendingRequestId = useRef<string | null>(null);
+  const pendingSend = useRef(false);
   const [assessment, setAssessment] = useState<TriageAssessmentResponse | null>(
     null
   );
@@ -71,6 +84,14 @@ function TriageChatContent() {
     let isMounted = true;
 
     async function initializeSession() {
+      sessionStorage.removeItem("careroute_patient_concern");
+      const draft = takeTriageDraft();
+      if (draft) {
+        sessionStorage.removeItem(TRIAGE_SESSION_ID_KEY);
+        setInputText(draft);
+        setIsInitializing(false);
+        return;
+      }
       const storedSessionId =
         typeof window !== "undefined"
           ? sessionStorage.getItem(TRIAGE_SESSION_ID_KEY)
@@ -81,7 +102,7 @@ function TriageChatContent() {
           // Restore conversation history from existing session
           const [history, sessionDetails] = await Promise.all([
             triageService.getSessionMessages(storedSessionId),
-            triageService.getSession(storedSessionId).catch(() => null),
+            triageService.getSession(storedSessionId),
           ]);
 
           if (isMounted) {
@@ -98,49 +119,22 @@ function TriageChatContent() {
               );
             }
 
-            if (sessionDetails?.assessment) {
-              setAssessment(sessionDetails.assessment);
-              if (sessionDetails.assessment.red_flag_detected) {
-                setSafetyAlert({
-                  isTriggered: true,
-                  title: "Critical Warning Signs Detected",
-                  message:
-                    sessionDetails.assessment.guidance ||
-                    "Emergency warning signs were identified. Emergency evaluation is required.",
-                  actionRecommendation:
-                    sessionDetails.assessment.guidance ||
-                    EMERGENCY_CONTACT.guidanceText,
-                  hotline: EMERGENCY_CONTACT.hotlineText,
-                });
-              } else if (
-                sessionDetails.status === "COMPLETED" ||
-                sessionDetails.status === "ESCALATED"
-              ) {
-                setIsCompleted(true);
-              }
+            setAssessment(sessionDetails.assessment ?? null);
+            setDisposition(sessionDetails.disposition ?? "HUMAN_REVIEW_REQUIRED");
+            setGuidance(sessionDetails.assessment?.guidance || "");
+
+          }
+        } catch (error) {
+          if (isMounted) {
+            if (error instanceof TriageApiError && (error.status === 404 || error.status === 403)) {
+              sessionStorage.removeItem(TRIAGE_SESSION_ID_KEY);
+              setSessionId(null);
+            } else {
+              setSessionId(storedSessionId);
+              setDisposition("HUMAN_REVIEW_REQUIRED");
+              setGuidance("This session could not be verified. Refresh to resume it, or contact a healthcare professional directly.");
             }
           }
-        } catch {
-          // If session is expired or invalid in backend, clean up gracefully
-          if (typeof window !== "undefined") {
-            sessionStorage.removeItem(TRIAGE_SESSION_ID_KEY);
-          }
-          if (isMounted) {
-            setSessionId(null);
-          }
-        }
-      }
-
-      // If no stored session or clean start, check URL/session concern to prefill input
-      if (!storedSessionId && isMounted) {
-        const urlConcern = searchParams.get("concern");
-        const storedConcern =
-          typeof window !== "undefined"
-            ? sessionStorage.getItem("careroute_patient_concern")
-            : null;
-        const initialText = urlConcern || storedConcern || "";
-        if (initialText) {
-          setInputText(initialText);
         }
       }
 
@@ -154,14 +148,17 @@ function TriageChatContent() {
     return () => {
       isMounted = false;
     };
-  }, [searchParams]);
+  }, []);
 
   const handleSendMessage = async (e?: React.FormEvent, retryText?: string) => {
     if (e) e.preventDefault();
 
     const isRetry = typeof retryText === "string";
     const textToSend = (isRetry ? retryText : inputText).trim();
-    if (!textToSend || isLoading || safetyAlert || isCompleted) return;
+    if (!textToSend || pendingSend.current || !canRespond) return;
+    pendingSend.current = true;
+    const requestId = isRetry && pendingRequestId.current ? pendingRequestId.current : crypto.randomUUID();
+    pendingRequestId.current = requestId;
 
     setErrorMessage(null);
     setIsRetryableError(false);
@@ -205,12 +202,11 @@ function TriageChatContent() {
         setSessionId(currentSessionId);
         if (typeof window !== "undefined") {
           sessionStorage.setItem(TRIAGE_SESSION_ID_KEY, currentSessionId);
-          sessionStorage.setItem("careroute_patient_concern", textToSend);
         }
       }
 
       // 2. Process message through conversational triage endpoint
-      const turn = await triageService.sendMessage(currentSessionId, textToSend);
+      const turn = await triageService.sendMessage(currentSessionId, textToSend, requestId);
 
       // On successful turn, clear failedMessage since it was successfully processed
       setFailedMessage(null);
@@ -227,55 +223,11 @@ function TriageChatContent() {
         },
       ]);
 
-      // 4. Handle safety flags and emergency red flags
-      const isRedFlag =
-        (turn.safety_flags && turn.safety_flags.length > 0) ||
-        turn.stop_reason === "EMERGENCY_RED_FLAG";
-
-      if (isRedFlag) {
-        const alert: RedFlagAlert = {
-          isTriggered: true,
-          title: "Critical Warning Signs Detected",
-          message:
-            turn.assistant_message ||
-            turn.assessment?.guidance ||
-            "Emergency warning signs were detected during clinical triage intake.",
-          actionRecommendation:
-            turn.assessment?.guidance ||
-            EMERGENCY_CONTACT.guidanceText,
-          hotline: EMERGENCY_CONTACT.hotlineText,
-        };
-        setSafetyAlert(alert);
-        if (turn.assessment) {
-          setAssessment(turn.assessment);
-        }
-        return;
-      }
-
-      // 5. Handle completion
-      if (turn.is_complete) {
-        setIsCompleted(true);
-        if (turn.assessment) {
-          setAssessment(turn.assessment);
-          if (typeof window !== "undefined") {
-            const specialtyName =
-              turn.assessment.recommended_specialty_name || "General Medicine";
-            sessionStorage.setItem(
-              "careroute_triage_specialties",
-              JSON.stringify([specialtyName])
-            );
-            if (turn.assessment.recommended_specialty_id) {
-              sessionStorage.setItem(
-                "careroute_triage_specialty_id",
-                turn.assessment.recommended_specialty_id
-              );
-            }
-            sessionStorage.setItem(
-              "careroute_triage_care_direction",
-              turn.assessment.guidance || "Outpatient Clinical Consultation"
-            );
-          }
-        }
+      setAssessment(turn.assessment ?? null);
+      setDisposition(turn.disposition ?? "HUMAN_REVIEW_REQUIRED");
+      setGuidance(turn.assessment?.guidance || turn.assistant_message);
+      if (!turn.persisted) {
+        setErrorMessage("This turn could not be saved. Follow the guidance shown here.");
       }
     } catch (err: unknown) {
       let message = "An unexpected error occurred during triage processing.";
@@ -326,6 +278,7 @@ function TriageChatContent() {
       setIsRetryableError(isTransient && !isCapacityExhausted);
       setIsQuotaExhausted(isCapacityExhausted);
     } finally {
+      pendingSend.current = false;
       setIsLoading(false);
     }
   };
@@ -351,12 +304,14 @@ function TriageChatContent() {
     setFailedMessage(null);
     setIsRetryableError(false);
     setIsQuotaExhausted(false);
-    setSafetyAlert(null);
-    setIsCompleted(false);
+    setDisposition("IN_PROGRESS");
+    setGuidance("");
+    pendingRequestId.current = null;
     setAssessment(null);
   };
 
   const handleProceedToDoctorMatching = () => {
+    if (!isCompleted || !sessionId || !assessment?.recommended_specialty_id) return;
     const storedHospId =
       typeof window !== "undefined"
         ? sessionStorage.getItem("careroute_selected_hospital_id")
@@ -373,7 +328,7 @@ function TriageChatContent() {
   };
 
   const isInputDisabled =
-    isLoading || isInitializing || Boolean(safetyAlert) || isCompleted;
+    isLoading || isInitializing || !canRespond;
 
   if (isInitializing) {
     return (
@@ -435,6 +390,12 @@ function TriageChatContent() {
 
       {/* Emergency Red Flag Banner */}
       {safetyAlert && <EmergencyBanner alert={safetyAlert} />}
+      {requiresReview && (
+        <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950">
+          <p className="font-semibold">Clinical review needed</p>
+          <p>{guidance || "Please contact a healthcare professional directly to review your concern."}</p>
+        </div>
+      )}
 
       {/* Completion Assessment Card */}
       {isCompleted && assessment && (
@@ -523,7 +484,7 @@ function TriageChatContent() {
               <p className="text-xs md:text-sm text-rose-800">{errorMessage}</p>
               {isQuotaExhausted ? (
                 <p className="text-xs text-rose-700 font-medium">
-                  Your intake history has been saved. Due to temporary AI capacity limits, repeated attempts right now are unlikely to succeed. You can proceed directly to choose a doctor or check back later.
+                  Triage is unable to complete this assessment right now. Please contact a healthcare professional directly or check back later.
                 </p>
               ) : (
                 isRetryableError && failedMessage && (
@@ -535,17 +496,7 @@ function TriageChatContent() {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-            {isQuotaExhausted ? (
-              <Button
-                variant="default"
-                size="sm"
-                onClick={handleProceedToDoctorMatching}
-                className="text-xs bg-sky-700 hover:bg-sky-800 text-white shadow-2xs flex items-center gap-1.5"
-              >
-                Find Available Doctors
-                <ArrowRight size={13} />
-              </Button>
-            ) : (
+            {!isQuotaExhausted && (
               isRetryableError && failedMessage && (
                 <Button
                   variant="default"

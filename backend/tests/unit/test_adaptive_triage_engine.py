@@ -271,7 +271,8 @@ def test_scenario_05_dizziness(db_session: Session, make_session):
     turn = orchestrator.process_patient_turn(session.id, "It happens mainly in the morning.", "pat-triage-usr-1")
 
     assert turn.is_complete is False
-    assert "room spinning" in turn.assistant_message
+    assert "lose consciousness" in turn.assistant_message
+    assert "room spinning" not in turn.assistant_message
 
 
 def test_scenario_06_sleep_difficulties(db_session: Session, make_session):
@@ -619,9 +620,10 @@ def test_scenario_18_gemini_provider_failure_fails_closed(db_session: Session, m
     )
     orchestrator = ConversationalTriageOrchestrator(db=db_session, llm_provider=failing_provider)
 
-    with pytest.raises(TriageLLMUnavailableError) as exc_info:
-        orchestrator.process_patient_turn(session.id, "I have chest discomfort.", "pat-triage-usr-1")
-    assert "temporarily unavailable" in str(exc_info.value)
+    turn = orchestrator.process_patient_turn(session.id, "I have chest discomfort.", "pat-triage-usr-1")
+    assert turn.disposition == "HUMAN_REVIEW_REQUIRED"
+    assert turn.assessment.recommended_specialty_id is None
+    assert not turn.assessment.red_flag_detected
 
 
 def test_scenario_19_uncertain_response_human_review(db_session: Session, make_session):

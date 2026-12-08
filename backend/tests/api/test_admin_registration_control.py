@@ -265,14 +265,17 @@ def test_admin_bootstrap_cli_safety(db_session: Session):
         email="dryrun.admin@test.org",
         full_name="Dry Run Admin",
         dry_run=True,
+        session_factory=lambda: Session(bind=db_session.get_bind()),
     )
     assert dry_run_success is True
+    assert db_session.query(Profile).filter_by(email="dryrun.admin@test.org").first() is None
 
     # 2. Invalid email rejected
     invalid_email_res = create_admin_user(
         email="notanemail",
         full_name="Invalid Admin",
         dry_run=True,
+        session_factory=lambda: Session(bind=db_session.get_bind()),
     )
     assert invalid_email_res is False
 

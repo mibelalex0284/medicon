@@ -95,16 +95,19 @@ function DoctorConsultationInner() {
 
   useEffect(() => {
     loadConsultationData();
+  }, [loadConsultationData]);
 
-    if (sessionId) {
+  const reportSessionId = consultation?.triageSessionId || sessionId;
+  useEffect(() => {
+    let current = true;
+    if (reportSessionId) {
       triageService
-        .getPreConsultationReport(sessionId)
-        .then((report) => setPreConsultationReport(report))
-        .catch((err) => {
-          console.warn("Could not fetch pre-consultation report:", err);
-        });
+        .getPreConsultationReport(reportSessionId)
+        .then((report) => { if (current) setPreConsultationReport(report); })
+        .catch(() => { if (current) setPreConsultationReport(null); });
     }
-  }, [loadConsultationData, sessionId]);
+    return () => { current = false; };
+  }, [reportSessionId]);
 
   // Consultation elapsed timer
   useEffect(() => {

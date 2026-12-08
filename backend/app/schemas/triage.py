@@ -1,9 +1,10 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID
+from pydantic import BaseModel, ConfigDict, AliasPath, Field
 from app.models.triage_assessment import TriageUrgency
 from app.models.triage_question import QuestionResponseType
-from app.models.triage_session import TriageSessionStatus
+from app.models.triage_session import TriageDisposition, TriageSessionStatus
 
 
 class TriageSessionCreate(BaseModel):
@@ -45,6 +46,7 @@ class TriageAssessmentResponse(BaseModel):
     triage_session_id: str
     urgency: TriageUrgency
     confidence: float
+    disposition: TriageDisposition = TriageDisposition.HUMAN_REVIEW_REQUIRED
     needs_escalation: bool
     red_flag_detected: bool
     red_flag_codes: List[str]
@@ -61,6 +63,8 @@ class TriageSessionResponse(BaseModel):
     id: str
     patient_id: str
     status: TriageSessionStatus
+    disposition: TriageDisposition = Field(validation_alias=AliasPath("effective_disposition"))
+    revision: int
     original_input: str
     confirmed_input: Optional[str] = None
     language: str
@@ -73,6 +77,7 @@ class TriageSessionResponse(BaseModel):
 
 class TriageMessageCreate(BaseModel):
     content: str = Field(..., min_length=1, max_length=4000)
+    request_id: Optional[UUID] = None
 
 
 class TriageMessageResponse(BaseModel):
@@ -99,6 +104,9 @@ class SelectedQuestionSummary(BaseModel):
 class TriageConversationalTurnResponse(BaseModel):
     session_id: str
     conversation_turn: int
+    disposition: TriageDisposition = TriageDisposition.IN_PROGRESS
+    revision: int = 0
+    persisted: bool = True
     is_complete: bool
     stop_reason: Optional[str] = None
     patient_message: str
@@ -137,3 +145,17 @@ class PreConsultationReportResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+
+
+class TriageNavigationRequest(BaseModel):
+    navigation_source: Literal["standalone", "triage"] = "standalone"
+    triage_session_id: Optional[str] = Field(None, min_length=1, max_length=36)
+    triage_assessment_id: Optional[str] = Field(None, min_length=1, max_length=36)
+    triage_revision: Optional[int] = Field(None, ge=1)
+
+    @property
+    def is_triage_linked(self) -> bool:
+        return self.navigation_source == "triage" or any((
+            self.triage_session_id is not None, self.triage_assessment_id is not None,
+            self.triage_revision is not None,
+        ))

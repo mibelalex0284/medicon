@@ -69,6 +69,7 @@ export interface BackendPatientQueueStatusResponse {
 }
 
 export interface BackendConsultationResponse {
+  triage_session_id?: string | null;
   id: string;
   queue_entry_id: string;
   appointment_id: string;
@@ -254,6 +255,7 @@ export function mapBackendConsultationToFrontend(
     id: raw.id,
     queueEntryId: raw.queue_entry_id,
     appointmentId: raw.appointment_id,
+    triageSessionId: raw.triage_session_id ?? undefined,
     patientId: raw.patient_id,
     patientName: raw.patient_name || "Patient",
     doctorId: raw.doctor_id,

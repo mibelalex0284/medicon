@@ -2,10 +2,9 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
+import { setTriageDraft } from "@/services/triage/draft";
 import { Button } from "@/components/ui/button";
 import {
-  Mic,
-  MicOff,
   ArrowRight,
   HelpCircle,
   Clock,
@@ -16,7 +15,6 @@ import {
 export default function FindCarePage() {
   const router = useRouter();
   const [concern, setConcern] = useState("");
-  const [isListening, setIsListening] = useState(false);
   const [quickPrompts] = useState([
     "Persistent dry cough for several days",
     "Dull ache in lower back after lifting",
@@ -24,28 +22,12 @@ export default function FindCarePage() {
     "Digestive discomfort after meals",
   ]);
 
-  const toggleVoice = () => {
-    if (isListening) {
-      setIsListening(false);
-    } else {
-      setIsListening(true);
-      // Simulated speech-to-text progression
-      setTimeout(() => {
-        setConcern("I have had a worsening dry cough and slight chest tightness for 4 days.");
-        setIsListening(false);
-      }, 1500);
-    }
-  };
-
   const handleContinue = (e: React.FormEvent) => {
     e.preventDefault();
     if (!concern.trim()) return;
 
-    // Pass concern to triage session via query or sessionStorage
-    if (typeof window !== "undefined") {
-      sessionStorage.setItem("careroute_patient_concern", concern.trim());
-    }
-    router.push(`/patient/triage?concern=${encodeURIComponent(concern.trim())}`);
+    setTriageDraft(concern.trim());
+    router.push("/patient/triage");
   };
 
   return (
@@ -80,27 +62,6 @@ export default function FindCarePage() {
           />
 
           <div className="flex items-center justify-between pt-3 border-t border-slate-100 mt-2">
-            <button
-              type="button"
-              onClick={toggleVoice}
-              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                isListening
-                  ? "bg-rose-100 text-rose-800 animate-pulse border border-rose-300"
-                  : "bg-slate-100 hover:bg-slate-200 text-slate-700"
-              }`}
-            >
-              {isListening ? (
-                <>
-                  <MicOff size={15} />
-                  Listening... Speak clearly
-                </>
-              ) : (
-                <>
-                  <Mic size={15} />
-                  Voice Input (Optional)
-                </>
-              )}
-            </button>
 
             <span className="text-[11px] text-slate-400 font-mono">
               {concern.length} chars

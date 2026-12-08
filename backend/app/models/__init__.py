@@ -13,7 +13,7 @@ from app.models.specialty import Specialty
 from app.models.system_setting import SystemSetting
 from app.models.triage_answer import TriageAnswer
 from app.models.triage_assessment import TriageAssessment, TriageUrgency
-from app.models.triage_message import TriageMessage
+from app.models.triage_message import TriageMessage, TriageTurnReceipt
 from app.models.triage_question import QuestionResponseType, TriageQuestion
 from app.models.triage_session import TriageSession, TriageSessionStatus
 
@@ -36,6 +36,7 @@ __all__ = [
     "TriageSession",
     "TriageSessionStatus",
     "TriageMessage",
+    "TriageTurnReceipt",
     "TriageQuestion",
     "QuestionResponseType",
     "TriageAnswer",

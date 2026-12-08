@@ -179,19 +179,11 @@ function DoctorMatchingContent() {
   async function fetchRecommendations(hospIdOverride?: string) {
     setIsLoading(true);
     setErrorMessage(null);
+    setResponse(null);
 
     const resolvedSessionId =
-      urlSessionId ||
-      (typeof window !== "undefined"
-        ? sessionStorage.getItem("careroute_triage_session_id")
-        : null);
-
-    const storedSpecialtyId =
-      typeof window !== "undefined"
-        ? sessionStorage.getItem("careroute_triage_specialty_id")
-        : null;
-
-    if (!resolvedSessionId && !storedSpecialtyId) {
+      urlSessionId || sessionStorage.getItem("careroute_triage_session_id");
+    if (!resolvedSessionId) {
       setIsLoading(false);
       setErrorMessage("NO_SESSION");
       return;
@@ -209,17 +201,11 @@ function DoctorMatchingContent() {
             null);
 
     try {
-      const payload: { triage_session_id?: string; specialty_id?: string; hospital_id?: string } = {};
-      if (resolvedSessionId) {
-        payload.triage_session_id = resolvedSessionId;
-      } else if (storedSpecialtyId) {
-        payload.specialty_id = storedSpecialtyId;
-      }
-      if (effectiveHospId) {
-        payload.hospital_id = effectiveHospId;
-      }
-
-      const data = await doctorService.recommendDoctors(payload);
+      const data = await doctorService.recommendDoctors({
+        navigation_source: "triage",
+        triage_session_id: resolvedSessionId,
+        hospital_id: effectiveHospId || undefined,
+      });
       setResponse(data);
       if (data.applied_hospital_id) {
         setSelectedHospitalId(data.applied_hospital_id);
@@ -347,11 +333,12 @@ function DoctorMatchingContent() {
         // Fallback to user.id if /patients/me is unavailable
       }
 
-      const storedConcern =
-        typeof window !== "undefined"
-          ? sessionStorage.getItem("careroute_patient_concern") ||
-            "Outpatient clinical consultation"
-          : "Outpatient clinical consultation";
+      const triageSessionId = urlSessionId || sessionStorage.getItem("careroute_triage_session_id");
+      if (response?.disposition !== "OUTPATIENT_NAVIGATION_ALLOWED"
+          || !triageSessionId || !response.triage_assessment_id || !response.triage_revision) {
+        setBookingError("Return to triage to verify the current decision before booking.");
+        return;
+      }
 
       const hospitalId =
         selectedDoctorForBooking.doctor.hospital_id ||
@@ -367,7 +354,10 @@ function DoctorMatchingContent() {
         scheduled_start: selectedSlot.start_time,
         scheduled_end: selectedSlot.end_time,
         appointment_type: "in_person",
-        reason: storedConcern,
+        navigation_source: "triage",
+        triage_session_id: triageSessionId,
+        triage_assessment_id: response.triage_assessment_id,
+        triage_revision: response.triage_revision,
       });
 
       setBookingSuccess(true);
@@ -376,7 +366,10 @@ function DoctorMatchingContent() {
       }, 700);
     } catch (err: unknown) {
       if (err instanceof AppointmentApiError) {
-        if (err.status === 409) {
+        if (err.code?.startsWith("TRIAGE_") || err.code === "STALE_TRIAGE_ASSESSMENT") {
+          setBookingError(err.message);
+          setResponse(null);
+        } else if (err.status === 409) {
           setBookingError(
             "This slot was just booked by another patient or conflicts with existing appointments. Please select another slot."
           );
@@ -679,6 +672,14 @@ function DoctorMatchingContent() {
   }
 
   // 5. Empty State: No Eligible Doctors (Requirement E)
+  if (response && response.disposition !== "OUTPATIENT_NAVIGATION_ALLOWED") {
+    return (
+      <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-5 text-amber-950">
+        {response.message}
+      </div>
+    );
+  }
+
   const recommendations = response?.recommendations || [];
   if (response?.status === "NO_ELIGIBLE_DOCTORS" || recommendations.length === 0) {
     return (

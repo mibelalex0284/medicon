@@ -608,7 +608,7 @@ def test_controlled_question_bank_wording_quality():
 # ==============================================================================
 # OPTIMIZATION A TESTS: Provider & Client Lifecycle Reuse
 # ==============================================================================
-def test_provider_reuse_and_client_lifecycle():
+def test_provider_reuse_and_client_lifecycle(monkeypatch):
     """Verify application-lifetime provider and underlying client reuse and closing."""
     # 1. Multiple get_llm_provider calls return the same singleton instance
     p1 = get_llm_provider()
@@ -617,6 +617,7 @@ def test_provider_reuse_and_client_lifecycle():
     assert isinstance(p1, GeminiProvider)
 
     # 2. Underlying genai.Client reuse across calls
+    monkeypatch.setattr(p1, "api_key", "test-only-client-lifecycle")
     mock_genai_client = MagicMock()
     with patch("google.genai.Client", return_value=mock_genai_client):
         c1 = p1._get_client()

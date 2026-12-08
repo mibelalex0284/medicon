@@ -8,7 +8,8 @@ from app.core.exceptions import (
     NotFoundError,
 )
 from app.models.profile import Profile
-from app.models.triage_assessment import TriageAssessment, TriageUrgency
+from app.models.triage_assessment import TriageUrgency
+from app.models.triage_session import TriageDisposition
 from app.ranking.deterministic import (
     DeterministicDoctorRankingProvider,
     deterministic_ranking_provider,
@@ -22,13 +23,14 @@ from app.repositories.doctor_repository import doctor_repo
 from app.repositories.hospital_repository import hospital_repo
 from app.repositories.patient_repository import patient_repo
 from app.repositories.specialty_repository import specialty_repo
-from app.repositories.triage_repository import triage_repo
 from app.schemas.doctor_recommendation import (
     DoctorRecommendationRequest,
     DoctorRecommendationResponse,
 )
 from app.services.appointment_service import appointment_service
 from app.services.system_setting_service import system_setting_service
+from app.services.triage_navigation import doctor_matches_specialty, load_navigation_session, require_outpatient_navigation
+from app.services.triage_safety import EMERGENCY_GUIDANCE, HUMAN_REVIEW_GUIDANCE
 
 
 class DoctorRecommendationService:
@@ -92,59 +94,38 @@ class DoctorRecommendationService:
 
         # 2. Triage Session Integration & Safety
         target_specialty_id = request.specialty_id
-        is_emergency_escalation = False
         escalation_notice = None
         triage_urgency = None
-
-        if request.triage_session_id:
-            session = triage_repo.get_session(db, request.triage_session_id)
-            if not session:
-                raise NotFoundError(
-                    message=f"Triage session with id '{request.triage_session_id}' not found",
-                    code="TRIAGE_SESSION_NOT_FOUND",
+        navigation = {}
+        if request.is_triage_linked:
+            patient = patient_repo.get_by_auth_user_id(db, current_user.id) if current_user.is_patient else None
+            if not patient:
+                raise ForbiddenError(message="Triage navigation is restricted to the patient.",
+                                     code="FORBIDDEN_TRIAGE_SESSION_ACCESS")
+            session = load_navigation_session(db, request, patient.id)
+            disposition = session.effective_disposition
+            if disposition != TriageDisposition.OUTPATIENT_NAVIGATION_ALLOWED:
+                emergency = disposition == TriageDisposition.EMERGENCY_ESCALATION
+                guidance = "EMERGENCY SAFETY NOTICE: " + EMERGENCY_GUIDANCE if emergency else HUMAN_REVIEW_GUIDANCE
+                return DoctorRecommendationResponse(
+                    recommendations=[], status="EMERGENCY_ESCALATION" if emergency else "TRIAGE_NAVIGATION_BLOCKED",
+                    message=guidance, applied_hospital_id=hospital_id, total_eligible_doctors=0,
+                    is_emergency_escalation=emergency, escalation_notice=guidance, disposition=disposition,
+                    urgency=session.assessment.urgency if session.assessment else None,
                 )
-
-            # Security: verify ownership (session must belong to the authenticated patient)
-            if current_user.is_patient:
-                patient = patient_repo.get_by_auth_user_id(db, current_user.id)
-                if not patient or session.patient_id != patient.id:
-                    raise ForbiddenError(
-                        message="Access forbidden: triage session does not belong to the authenticated patient",
-                        code="FORBIDDEN_TRIAGE_SESSION_ACCESS",
-                    )
-
-            # Retrieve assessment
-            assessment = session.assessment or db.query(TriageAssessment).filter(
-                TriageAssessment.triage_session_id == session.id
-            ).first()
-            if not assessment:
-                raise NotFoundError(
-                    message=f"Triage assessment not found for session '{session.id}'",
-                    code="TRIAGE_ASSESSMENT_NOT_FOUND",
-                )
-
-            # Authoritative specialty from triage assessment
-            if assessment.recommended_specialty_id:
-                target_specialty_id = assessment.recommended_specialty_id
-
+            assessment = require_outpatient_navigation(session)
+            if target_specialty_id and target_specialty_id != assessment.recommended_specialty_id:
+                raise ConflictError(message="The requested specialty does not match the triage decision.",
+                                    code="TRIAGE_SPECIALTY_MISMATCH")
+            target_specialty_id = assessment.recommended_specialty_id
             triage_urgency = assessment.urgency
-
-            # Emergency determination is distinct from urgency classification.
-            # True emergency is identified by red flags.
-            if assessment.red_flag_detected:
-                is_emergency_escalation = True
-                escalation_notice = (
-                    "EMERGENCY SAFETY NOTICE: Triage assessment indicated critical warning signs or "
-                    "red-flag emergency symptoms. Immediate emergency medical care is advised. "
-                    "Outpatient doctor selection is not a substitute for emergency evaluation."
-                )
-            elif assessment.urgency == TriageUrgency.HIGH:
-                # High urgency without an emergency determination allows urgent consultation pathway.
-                is_emergency_escalation = False
+            navigation = {"disposition": disposition, "triage_assessment_id": assessment.id,
+                          "triage_revision": session.revision}
+            if triage_urgency == TriageUrgency.HIGH:
                 escalation_notice = (
                     "HIGH CLINICAL URGENCY: Your reported symptoms indicate elevated clinical urgency. "
                     "Please schedule a prompt / urgent consultation with the recommended clinical specialty. "
-                    "Safety notice: Absence of red-flag symptoms does not guarantee safety. If your condition "
+                    "Absence of red-flag symptoms does not guarantee safety. If your condition "
                     "worsens suddenly, seek immediate emergency medical care."
                 )
 
@@ -171,21 +152,7 @@ class DoctorRecommendationService:
             is_active=True,
         )
 
-        # Enforce clinical specialty consistency: a doctor whose primary clinical focus is
-        # in another specialty (e.g. primary Dermatology) must not be matched or presented
-        # as a specialist for an unrelated required specialty (e.g. General Medicine).
-        filtered_candidates = []
-        for doc in candidate_doctors:
-            doc_specs = doc.specialties or []
-            target_ds = next((ds for ds in doc_specs if ds.specialty_id == target_specialty_id), None)
-            if not target_ds:
-                continue
-            primary_ds = next((ds for ds in doc_specs if ds.is_primary), None)
-            if primary_ds and primary_ds.specialty_id != target_specialty_id:
-                # Doctor's primary focus is in another domain; exclude from this specialty
-                continue
-            filtered_candidates.append(doc)
-        candidate_doctors = filtered_candidates
+        candidate_doctors = [doc for doc in candidate_doctors if doctor_matches_specialty(doc, target_specialty_id)]
 
         # Filter by clinic station intake status:
         # A physician whose clinic station is paused is not currently accepting new triage intakes.
@@ -230,7 +197,7 @@ class DoctorRecommendationService:
                 applied_specialty_name=specialty.name,
                 applied_hospital_id=hospital_id,
                 total_eligible_doctors=0,
-                is_emergency_escalation=is_emergency_escalation,
+                **navigation,
                 escalation_notice=escalation_notice,
                 urgency=triage_urgency,
             )
@@ -244,22 +211,15 @@ class DoctorRecommendationService:
             wait_provider=self.wait_provider,
         )
 
-        status_code = "EMERGENCY_ESCALATION" if is_emergency_escalation else "SUCCESS"
-        message = (
-            f"Successfully matched and ranked {len(ranked_recommendations)} doctor(s) for {specialty.name}."
-            if not is_emergency_escalation
-            else "Emergency notice active. Recommendations provided for urgent consultation if appropriate."
-        )
-
         return DoctorRecommendationResponse(
             recommendations=ranked_recommendations,
-            status=status_code,
-            message=message,
+            status="SUCCESS",
+            message=f"Successfully matched and ranked {len(ranked_recommendations)} doctor(s) for {specialty.name}.",
             applied_specialty_id=target_specialty_id,
             applied_specialty_name=specialty.name,
             applied_hospital_id=hospital_id,
             total_eligible_doctors=len(candidate_doctors),
-            is_emergency_escalation=is_emergency_escalation,
+            **navigation,
             escalation_notice=escalation_notice,
             urgency=triage_urgency,
         )

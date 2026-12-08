@@ -85,7 +85,7 @@ class InformationCompletenessQuestionSelector:
         # 4. Critical safety screening covered or verified (0.15)
         safety_checked = (
             len(state.safety_screenings) > 0
-            or any(state.is_known(crit) for crit in self.CRITICAL_SAFETY_EVIDENCES)
+            or any(state.is_resolved(crit) for crit in self.CRITICAL_SAFETY_EVIDENCES)
         )
         if safety_checked:
             score += 0.15
@@ -376,8 +376,8 @@ class InformationCompletenessQuestionSelector:
         for crit_code in self.CRITICAL_SAFETY_EVIDENCES:
             base_id = crit_code.split("_@_")[0]
             if (
-                not state.is_known(base_id)
-                and not state.is_known(crit_code)
+                not state.is_resolved(base_id)
+                and not state.is_resolved(crit_code)
                 and base_id not in state.questions_asked
                 and crit_code not in state.questions_asked
                 and self.evidence_provider.is_dependency_satisfied(
@@ -460,7 +460,7 @@ class InformationCompletenessQuestionSelector:
                 else:
                     proposal = self._propose_deterministic_fallback(state, information_gaps)
             except Exception as exc:
-                logger.warning(f"Question proposal failed from LLM provider: {exc}")
+                logger.warning("Question proposal failed (%s)", type(exc).__name__)
                 raise
 
             valid, rejection_reason = self.validate_proposed_question(
@@ -511,10 +511,7 @@ class InformationCompletenessQuestionSelector:
                 return controlled_q, proposal, None
             else:
                 last_rejection_reason = rejection_reason
-                logger.info(
-                    f"Rejected proposed question on attempt {attempt + 1}: {rejection_reason} "
-                    f"(question='{proposal.question}')"
-                )
+                logger.info("Rejected proposed question on attempt %d", attempt + 1)
 
         # Bounded retries exhausted without valid question -> Terminate safely with uncertainty
         uncertain_proposal = AdaptiveQuestionProposal(

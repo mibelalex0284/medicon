@@ -1,3 +1,10 @@
+export type TriageDisposition =
+  | "IN_PROGRESS"
+  | "CLARIFICATION_REQUIRED"
+  | "HUMAN_REVIEW_REQUIRED"
+  | "EMERGENCY_ESCALATION"
+  | "OUTPATIENT_NAVIGATION_ALLOWED";
+
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import { TriageUrgency, RedFlagAlert } from "@/types";
 
@@ -13,6 +20,8 @@ export interface TriageSessionResponse {
   original_input: string;
   confirmed_input?: string | null;
   language: string;
+  disposition: TriageDisposition;
+  revision: number;
   started_at: string;
   completed_at?: string | null;
   assessment?: TriageAssessmentResponse | null;
@@ -46,6 +55,7 @@ export interface TriageAssessmentResponse {
   triage_session_id: string;
   urgency: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | string;
   confidence: number;
+  disposition: TriageDisposition;
   needs_escalation: boolean;
   red_flag_detected: boolean;
   red_flag_codes: string[];
@@ -78,6 +88,9 @@ export interface PreConsultationReportResponse {
 export interface TriageConversationalTurnResponse {
   session_id: string;
   conversation_turn: number;
+  disposition: TriageDisposition;
+  revision: number;
+  persisted: boolean;
   is_complete: boolean;
   stop_reason?: string | null;
   patient_message: string;
@@ -105,7 +118,6 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
       if (supabase && isSupabaseConfigured()) {
         const { data } = await supabase.auth.getSession();
         if (data?.session?.access_token) {
-          localStorage.setItem("careroute_auth_token", data.session.access_token);
           headers["Authorization"] = `Bearer ${data.session.access_token}`;
           return headers;
         }
@@ -188,7 +200,8 @@ export class TriageService {
    */
   async sendMessage(
     sessionId: string,
-    content: string
+    content: string,
+    requestId: string
   ): Promise<TriageConversationalTurnResponse> {
     const headers = await getAuthHeaders();
     const res = await fetch(
@@ -196,7 +209,7 @@ export class TriageService {
       {
         method: "POST",
         headers,
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, request_id: requestId }),
       }
     );
     return handleResponse<TriageConversationalTurnResponse>(res);

@@ -6,7 +6,7 @@ from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.models.doctor import Doctor
 from app.models.profile import UserRole
 from app.models.triage_assessment import TriageAssessment, TriageUrgency
-from app.models.triage_session import TriageSession, TriageSessionStatus
+from app.models.triage_session import TriageDisposition, TriageSession, TriageSessionStatus
 from app.ranking.constants import (
     RANKING_WEIGHTS,
     WEIGHT_AVAILABILITY,
@@ -368,6 +368,7 @@ def test_scenario_i_emergency_escalation_preserved(db_session: Session, rec_setu
         confirmed_input="Sudden severe thunderclap headache, confusion",
         language="en",
         status=TriageSessionStatus.ESCALATED,
+        disposition=TriageDisposition.EMERGENCY_ESCALATION,
     )
     db_session.add(session)
     db_session.commit()
@@ -400,6 +401,8 @@ def test_scenario_i_emergency_escalation_preserved(db_session: Session, rec_setu
 
     # Emergency escalation must remain prominent and authoritative
     assert resp.status == "EMERGENCY_ESCALATION"
+    assert not resp.recommendations
+    assert resp.applied_specialty_id is None
     assert resp.is_emergency_escalation is True
     assert "EMERGENCY SAFETY NOTICE" in resp.escalation_notice
 

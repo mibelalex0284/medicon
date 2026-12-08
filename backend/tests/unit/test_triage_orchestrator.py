@@ -452,11 +452,11 @@ def test_pre_consultation_report_format_and_safety(db_session: Session, test_pat
     assert "4 days" in report_text
     assert "Patient-Reported Severity (1-10):" in report_text
     assert "6" in report_text
-    assert "Present Symptoms" in report_text
+    assert "Present Findings Extracted from Intake" in report_text
     assert "E_91" in report_text
-    assert "Explicitly Denied / Pertinent Negatives:" in report_text
+    assert "Pertinent Negative Findings:" in report_text
     assert "E_66" in report_text
-    assert "DENIED" in report_text
+    assert "negative in intake" in report_text
     assert "Urgency Level: MODERATE" in report_text
     assert "Recommended Specialty: Dermatology" in report_text
     assert "NOTICE:" in report_text

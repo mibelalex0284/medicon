@@ -112,6 +112,10 @@ def test_regression_breathing_difficulty_e66_escalation(db_session: Session, saf
         llm_provider=stub_llm,
     )
 
+    clarification = orchestrator.process_patient_turn(
+        session.id, "I feel strange when breathing", "pat-safety-usr-2",
+    )
+    assert clarification.disposition == "CLARIFICATION_REQUIRED"
     result = orchestrator.process_patient_turn(
         session_id=session.id,
         patient_message_text="yes",
@@ -371,7 +375,8 @@ def test_regression_patient_facing_diagnostic_protection(db_session: Session, sa
 
     # 3. Verify safe care navigation is communicated
     assert response.assessment.urgency == TriageUrgency.MODERATE
-    assert "routed your care to" in msg or "navigated your care to" in msg
+    assert response.disposition == "HUMAN_REVIEW_REQUIRED"
+    assert "contact a healthcare professional" in msg
 
 
 # ==============================================================================
@@ -397,7 +402,7 @@ def test_regression_emergency_overrides_differential(db_session: Session, safety
 
     result = orchestrator.process_patient_turn(
         session_id=session.id,
-        patient_message_text="yes",
+        patient_message_text="I have difficulty breathing",
         actor_auth_user_id="pat-safety-usr-2",
     )
 
